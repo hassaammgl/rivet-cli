@@ -27,9 +27,14 @@ return {
 ```
 
 Rivet generates CMake with `*_STANDARD_REQUIRED ON` and never falls back to an
-older standard. A dependency cannot raise or change the project's standard:
-`.pkg/deps.cmake` isolates dependency CMake scopes and removes standard compile
-features/options from dependency interfaces.
+older standard. Every dependency compiles with the project's `c_std` and
+`cpp_std`, not its own. Before changing dependency targets, rivet reads their
+compile features and `-std=` flags (including targets they link to). If a
+dependency needs a newer standard than the project, the build stops with an
+error naming the dependency, the standard it needs, and the project standard.
+Otherwise `.pkg/deps.cmake` isolates dependency CMake scopes, removes standard
+flags from dependency interfaces, and applies the project standard to the
+dependency targets themselves.
 
 ## GitHub dependencies (direct dependencies only)
 
@@ -49,9 +54,11 @@ return {
 ```
 
 Dependency names, `owner/repo`, tags, commits and targets are validated before
-any path or command is used; values starting with `-` are rejected. Dependency
-repos must have a root `CMakeLists.txt` and define the requested target. They
-are added with `add_subdirectory` and linked into the project.
+any path or command is used; values starting with `-` are rejected. A dependency
+repo must either have a root `CMakeLists.txt` defining the requested target, or
+be a rivet library package (a `package.lua` with `type = "lib"` and public
+headers in `include/`) exposing its package name as the target. Both are added
+with `add_subdirectory` and linked into the project.
 
 `rivet build` writes `package.lock`, which stores the full resolved commit SHA
 for each direct dependency. A locked commit is reused even if the tag moves.
@@ -68,3 +75,34 @@ The network test against `fmtlib/fmt` is ignored by default:
 ```sh
 cargo test --test deps_cli real_fmtlib_fmt_dependency -- --ignored --nocapture
 ```
+
+## Library packages
+
+Set `type = "lib"` in `package.lua` to build a static library. Put public headers
+in `include/` and sources in `src/`:
+
+```lua
+return {
+  name = "mathlib",
+  version = "0.1.0",
+  type = "lib",
+  cpp_std = "c++17",
+  deps = {},
+}
+```
+
+`rivet build` produces the library archive under `build/`; `rivet run` rejects
+library packages because they have no executable. Another rivet project can
+depend on a rivet library repository directly (even when it has no
+`CMakeLists.txt`):
+
+```lua
+deps = {
+  mathlib = { github = "owner/mathlib", tag = "v1", target = "mathlib" },
+}
+```
+
+The dependency's package name (`mathlib`) is the generated CMake target; its
+`include/` directory is exported to the dependent project. The library is
+compiled using the depending project's standards. If the library's `package.lua`
+declares a newer standard than the project, rivet stops with an error.

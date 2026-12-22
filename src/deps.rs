@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{self, Dependency, Manifest};
+use crate::manifest::{self, Dependency, Manifest, PackageType};
 
 const LOCK_VERSION: u32 = 1;
 
@@ -47,6 +47,8 @@ pub struct PreparedDep {
     pub target: String,
     pub commit: String,
     pub dir: PathBuf,
+    pub cmake_dir: PathBuf,
+    pub rivet_library: Option<String>,
 }
 
 pub fn validate_lock(root: &Path) -> Result<()> {
@@ -91,19 +93,36 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<Vec<PreparedDep>> {
                 dep.name, dep.github, entry.commit
             )
         })?;
-        if !dir.join("CMakeLists.txt").is_file() {
+        let (cmake_dir, rivet_library) = if dir.join("CMakeLists.txt").is_file() {
+            (dir.clone(), None)
+        } else if dir.join("package.lua").is_file() {
+            let library = manifest::load(&dir).with_context(|| {
+                format!(
+                    "invalid rivet library dependency `{}` ({})",
+                    dep.name, dep.github
+                )
+            })?;
+            prepare_rivet_library(&dep.name, manifest, &library, &dir)?;
+            let wrapper = root
+                .join(".pkg")
+                .join("rivet-deps")
+                .join(format!("{}-{}", dep.name, entry.commit));
+            (wrapper, Some(library.name))
+        } else {
             bail!(
-                "dependency `{}` ({}) has no CMakeLists.txt at its root; rivet dependencies must be CMake projects",
+                "dependency `{}` ({}) has no CMakeLists.txt at its root and no package.lua; rivet dependencies must be CMake projects or rivet libraries",
                 dep.name,
                 dep.github
             );
-        }
+        };
         new_lock.insert(dep.name.clone(), entry.clone());
         prepared.push(PreparedDep {
             name: dep.name.clone(),
             target: dep.target.clone(),
             commit: entry.commit,
             dir,
+            cmake_dir,
+            rivet_library,
         });
     }
 
@@ -112,6 +131,61 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<Vec<PreparedDep>> {
         write_lock(root, &new_lock)?;
     }
     Ok(prepared)
+}
+
+fn prepare_rivet_library(
+    dep_name: &str,
+    project: &Manifest,
+    library: &Manifest,
+    dir: &Path,
+) -> Result<()> {
+    if library.package_type != PackageType::Lib {
+        bail!(
+            "dependency `{dep_name}` has a package.lua but is a {} package, not a library; set type = \"lib\" in its package.lua",
+            library.package_type.label()
+        );
+    }
+    if !dir.join("include").is_dir() {
+        bail!(
+            "rivet library dependency `{dep_name}` ({}) has no include directory; public headers must be in include/",
+            library.name
+        );
+    }
+    if let Some(needed) = library.c_std
+        && project
+            .c_std
+            .is_none_or(|have| needed.cmake_number() > have.cmake_number())
+    {
+        match project.c_std {
+            Some(have) => bail!(
+                "dependency `{dep_name}` needs c_std = {}, but project has c_std = {}",
+                needed.label(),
+                have.label()
+            ),
+            None => bail!(
+                "dependency `{dep_name}` needs c_std = {}, but package.lua does not set c_std",
+                needed.label()
+            ),
+        }
+    }
+    if let Some(needed) = library.cpp_std
+        && project
+            .cpp_std
+            .is_none_or(|have| needed.cmake_number() > have.cmake_number())
+    {
+        match project.cpp_std {
+            Some(have) => bail!(
+                "dependency `{dep_name}` needs cpp_std = {}, but project has cpp_std = {}",
+                needed.label(),
+                have.label()
+            ),
+            None => bail!(
+                "dependency `{dep_name}` needs cpp_std = {}, but package.lua does not set cpp_std",
+                needed.label()
+            ),
+        }
+    }
+    Ok(())
 }
 
 fn load_lock(root: &Path) -> Result<BTreeMap<String, LockEntry>> {

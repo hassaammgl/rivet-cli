@@ -29,6 +29,10 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn normalized(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn last_line(output: &Output) -> String {
     stdout(output)
         .lines()
@@ -593,46 +597,188 @@ fn parallel_builds_share_cache_safely() {
 }
 
 #[test]
-fn dependency_cannot_change_project_standards() {
+fn dependency_requiring_newer_standard_by_feature_fails_clearly() {
     if !have_build_tools() {
         eprintln!("skipping: cmake/ninja not available");
         return;
     }
-    let root = temp_dir("standards");
+    let root = temp_dir("needs-newer-cpp");
     let cache = root.join("cache");
-    let (_, c_sha) = LocalRepo::create(
+    LocalRepo::create(
         &root,
         "acme",
-        "over-c",
+        "needsnewcpp",
         &[
             (
                 "CMakeLists.txt",
-                "cmake_minimum_required(VERSION 3.25)\nproject(over_c LANGUAGES C)\nset(CMAKE_C_STANDARD 17)\nset(CMAKE_C_STANDARD_REQUIRED ON)\nset(CMAKE_C_STANDARD 23 PARENT_SCOPE)\nadd_library(over_c STATIC over_c.c)\ntarget_include_directories(over_c PUBLIC include)\ntarget_compile_features(over_c PUBLIC c_std_17)\ntarget_compile_options(over_c PUBLIC -std=c17)\n",
+                "cmake_minimum_required(VERSION 3.25)\nproject(needsnewcpp LANGUAGES CXX)\nadd_library(needsnewcpp STATIC dep.cpp)\ntarget_compile_features(needsnewcpp PUBLIC cxx_std_20)\n",
             ),
+            ("dep.cpp", "int dep_value() { return 1; }\n"),
+        ],
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    needsnewcpp = { github = "acme/needsnewcpp", tag = "v1", target = "needsnewcpp" },
+  },
+}
+"#,
+        &[("src/main.cpp", "int main() { return 0; }\n")],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["build"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(
+        combined.contains("dependency `needsnewcpp` needs cpp_std = c++20"),
+        "output: {combined}"
+    );
+    assert!(
+        combined.contains("project has cpp_std = c++17"),
+        "output: {combined}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dependency_requiring_newer_standard_by_flag_fails_clearly() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("needs-newer-c");
+    let cache = root.join("cache");
+    LocalRepo::create(
+        &root,
+        "acme",
+        "needsnewc",
+        &[
             (
-                "include/over_c.h",
-                "#ifdef __cplusplus\nextern \"C\" {\n#endif\nlong over_c_version(void);\n#ifdef __cplusplus\n}\n#endif\n",
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.25)\nproject(needsnewc LANGUAGES C)\nadd_library(needsnewc STATIC dep.c)\ntarget_compile_options(needsnewc PRIVATE -std=c17)\n",
             ),
+            ("dep.c", "int dep_value(void) { return 1; }\n"),
+        ],
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  c_std = "c11",
+  deps = {
+    needsnewc = { github = "acme/needsnewc", tag = "v1", target = "needsnewc" },
+  },
+}
+"#,
+        &[("src/main.c", "int main(void) { return 0; }\n")],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["build"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(
+        combined.contains("dependency `needsnewc` needs c_std = c17"),
+        "output: {combined}"
+    );
+    assert!(
+        combined.contains("project has c_std = c11"),
+        "output: {combined}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dependency_requirement_only_through_linked_target_is_detected() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("linked-requirement");
+    let cache = root.join("cache");
+    LocalRepo::create(
+        &root,
+        "acme",
+        "linkedreq",
+        &[
             (
-                "over_c.c",
-                "#include \"over_c.h\"\nlong over_c_version(void) { return (long)__STDC_VERSION__; }\n",
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.25)\nproject(linkedreq LANGUAGES CXX)\nadd_library(base STATIC base.cpp)\ntarget_compile_features(base PUBLIC cxx_std_20)\nadd_library(wrapper STATIC wrapper.cpp)\ntarget_link_libraries(wrapper PRIVATE base)\n",
+            ),
+            ("base.cpp", "int base_value() { return 1; }\n"),
+            (
+                "wrapper.cpp",
+                "int base_value();\nint wrapper_value() { return base_value(); }\n",
             ),
         ],
         &["v1"],
     );
-    let (_, cpp_sha) = LocalRepo::create(
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    wrapper = { github = "acme/linkedreq", tag = "v1", target = "wrapper" },
+  },
+}
+"#,
+        &[("src/main.cpp", "int main() { return 0; }\n")],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["build"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(
+        combined.contains("dependency `wrapper` needs cpp_std = c++20"),
+        "output: {combined}"
+    );
+    assert!(
+        combined.contains("project has cpp_std = c++17"),
+        "output: {combined}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dependency_with_same_or_older_requirement_compiles_with_project_standard() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("compatible-standard");
+    let cache = root.join("cache");
+    let (_, sha) = LocalRepo::create(
         &root,
         "acme",
-        "over-cpp",
+        "compat",
         &[
             (
                 "CMakeLists.txt",
-                "cmake_minimum_required(VERSION 3.25)\nproject(over_cpp LANGUAGES CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(CMAKE_CXX_STANDARD 23 PARENT_SCOPE)\nadd_library(over_cpp STATIC over_cpp.cpp)\ntarget_include_directories(over_cpp PUBLIC include)\ntarget_compile_features(over_cpp PUBLIC cxx_std_20)\ntarget_compile_options(over_cpp PUBLIC -std=c++20)\n",
+                "cmake_minimum_required(VERSION 3.25)\nproject(compat LANGUAGES C CXX)\nset(CMAKE_C_STANDARD 17)\nset(CMAKE_C_STANDARD_REQUIRED ON)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nadd_library(compat_c STATIC compat_c.c)\ntarget_include_directories(compat_c PUBLIC include)\ntarget_compile_features(compat_c PUBLIC c_std_11)\ntarget_compile_options(compat_c PRIVATE -std=c99)\nadd_library(compat_cpp STATIC compat_cpp.cpp)\ntarget_include_directories(compat_cpp PUBLIC include)\ntarget_compile_features(compat_cpp PUBLIC cxx_std_17)\ntarget_compile_options(compat_cpp PRIVATE -std=c++14)\nadd_library(compat INTERFACE)\ntarget_link_libraries(compat INTERFACE compat_c compat_cpp)\n",
             ),
-            ("include/over_cpp.h", "long over_cpp_version();\n"),
             (
-                "over_cpp.cpp",
-                "#include \"over_cpp.h\"\nlong over_cpp_version() { return (long)__cplusplus; }\n",
+                "include/compat_c.h",
+                "#ifdef __cplusplus\nextern \"C\" {\n#endif\nlong compat_c_version(void);\n#ifdef __cplusplus\n}\n#endif\n",
+            ),
+            (
+                "compat_c.c",
+                "#include \"compat_c.h\"\nlong compat_c_version(void) { return (long)__STDC_VERSION__; }\n",
+            ),
+            ("include/compat_cpp.h", "long compat_cpp_version();\n"),
+            (
+                "compat_cpp.cpp",
+                "#include \"compat_cpp.h\"\nlong compat_cpp_version() { return (long)__cplusplus; }\n",
             ),
         ],
         &["v1"],
@@ -646,8 +792,7 @@ fn dependency_cannot_change_project_standards() {
   c_std = "c11",
   cpp_std = "c++17",
   deps = {
-    over_c = { github = "acme/over-c", tag = "v1", target = "over_c" },
-    over_cpp = { github = "acme/over-cpp", tag = "v1", target = "over_cpp" },
+    compat = { github = "acme/compat", tag = "v1", target = "compat" },
   },
 }
 "#,
@@ -658,7 +803,7 @@ fn dependency_cannot_change_project_standards() {
             ),
             (
                 "src/main.cpp",
-                "#include <iostream>\n#include \"over_c.h\"\n#include \"over_cpp.h\"\nextern \"C\" long app_c_version(void);\nint main() { std::cout << app_c_version() << ' ' << __cplusplus << ' ' << over_c_version() << ' ' << over_cpp_version() << '\\n'; }\n",
+                "#include <iostream>\n#include \"compat_c.h\"\n#include \"compat_cpp.h\"\nextern \"C\" long app_c_version(void);\nint main() { std::cout << app_c_version() << ' ' << __cplusplus << ' ' << compat_c_version() << ' ' << compat_cpp_version() << '\\n'; }\n",
             ),
         ],
     );
@@ -670,9 +815,8 @@ fn dependency_cannot_change_project_standards() {
         stderr(&output),
         stdout(&output)
     );
-    assert_eq!(last_line(&output), "201112 201703 201710 202002");
-    assert_eq!(lock_commit(&app, "over_c"), c_sha);
-    assert_eq!(lock_commit(&app, "over_cpp"), cpp_sha);
+    assert_eq!(last_line(&output), "201112 201703 201112 201703");
+    assert_eq!(lock_commit(&app, "compat"), sha);
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -754,7 +898,7 @@ fn dependency_without_target_fails_clearly() {
     let env = dep_env(&root, &cache);
     let output = rivet(&app, &["build"], &env);
     assert!(!output.status.success());
-    let combined = format!("{}\n{}", stdout(&output), stderr(&output));
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
     assert!(
         combined.contains("does not define target `wanted`"),
         "output: {combined}"
@@ -790,6 +934,182 @@ fn invalid_dependency_is_rejected_before_commands_or_files() {
     assert!(!app.join(".pkg").exists());
     assert!(!app.join("package.lock").exists());
     assert!(!cache.exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn builds_library_package_and_run_refuses_it() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("lib-project");
+    let cache = root.join("cache");
+    let lib = root.join("mathlib");
+    write_project(
+        &lib,
+        r#"return {
+  name = "mathlib",
+  version = "0.1.0",
+  type = "lib",
+  cpp_std = "c++17",
+  deps = {},
+}
+"#,
+        &[
+            ("include/mathlib.h", "int math_answer();\n"),
+            (
+                "src/mathlib.cpp",
+                "#include \"mathlib.h\"\nint math_answer() { return 42; }\n",
+            ),
+        ],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&lib, &["build"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let archive = lib.join("build").join("libmathlib.a");
+    assert!(archive.is_file(), "expected {}", archive.display());
+    assert!(
+        stdout(&output).contains("libmathlib.a"),
+        "{}",
+        stdout(&output)
+    );
+    let cmake = fs::read_to_string(lib.join(".pkg/CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("add_library(mathlib STATIC ${RIVET_SOURCES})"));
+    assert!(cmake.contains("target_include_directories(mathlib PUBLIC"));
+    assert!(!cmake.contains("add_executable"));
+
+    let run = rivet(&lib, &["run"], &env);
+    assert!(!run.status.success());
+    assert!(stderr(&run).contains("library"), "stderr: {}", stderr(&run));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn builds_dependency_on_rivet_library_without_cmakelists() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("rivet-lib-dep");
+    let cache = root.join("cache");
+    let (_, sha) = LocalRepo::create(
+        &root,
+        "acme",
+        "mathlib",
+        &[
+            (
+                "package.lua",
+                "return {\n  name = \"mathlib\",\n  version = \"0.1.0\",\n  type = \"lib\",\n  cpp_std = \"c++14\",\n  deps = {},\n}\n",
+            ),
+            (
+                "include/mathlib.h",
+                "int math_answer();\nlong math_cpp_version();\n",
+            ),
+            (
+                "src/mathlib.cpp",
+                "#include \"mathlib.h\"\nint math_answer() { return 42; }\nlong math_cpp_version() { return (long)__cplusplus; }\n",
+            ),
+        ],
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    mathlib = { github = "acme/mathlib", tag = "v1", target = "mathlib" },
+  },
+}
+"#,
+        &[(
+            "src/main.cpp",
+            "#include <iostream>\n#include \"mathlib.h\"\nint main() { std::cout << math_answer() << ' ' << math_cpp_version() << '\\n'; }\n",
+        )],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["run"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    assert_eq!(last_line(&output), "42 201703");
+    assert_eq!(lock_commit(&app, "mathlib"), sha);
+    let cache_entry = cached_repo(&cache, "acme", "mathlib", &sha);
+    assert!(cache_entry.join("package.lua").is_file());
+    assert!(!cache_entry.join("CMakeLists.txt").exists());
+    let wrapper = app
+        .join(".pkg/rivet-deps")
+        .join(format!("mathlib-{sha}"))
+        .join("CMakeLists.txt");
+    let wrapper_text = fs::read_to_string(&wrapper).unwrap();
+    assert!(wrapper_text.contains("add_library(mathlib STATIC"));
+    assert!(wrapper_text.contains("target_include_directories(mathlib PUBLIC"));
+    assert_no_temp_dirs(&cache.join("github/acme/mathlib"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn rivet_library_dependency_with_newer_standard_fails_clearly() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("rivet-lib-newer");
+    let cache = root.join("cache");
+    LocalRepo::create(
+        &root,
+        "acme",
+        "newermath",
+        &[
+            (
+                "package.lua",
+                "return {\n  name = \"newermath\",\n  version = \"0.1.0\",\n  type = \"lib\",\n  cpp_std = \"c++20\",\n  deps = {},\n}\n",
+            ),
+            ("include/newermath.h", "int value();\n"),
+            (
+                "src/newermath.cpp",
+                "#include \"newermath.h\"\nint value() { return 1; }\n",
+            ),
+        ],
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    newermath = { github = "acme/newermath", tag = "v1", target = "newermath" },
+  },
+}
+"#,
+        &[("src/main.cpp", "int main() { return 0; }\n")],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["build"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(
+        combined.contains("dependency `newermath` needs cpp_std = c++20"),
+        "output: {combined}"
+    );
+    assert!(
+        combined.contains("project has cpp_std = c++17"),
+        "output: {combined}"
+    );
     fs::remove_dir_all(&root).unwrap();
 }
 

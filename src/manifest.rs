@@ -135,10 +135,27 @@ impl Dependency {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PackageType {
+    #[default]
+    Bin,
+    Lib,
+}
+
+impl PackageType {
+    pub fn label(self) -> &'static str {
+        match self {
+            PackageType::Bin => "bin",
+            PackageType::Lib => "lib",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub name: String,
     pub version: String,
+    pub package_type: PackageType,
     pub c_std: Option<CStd>,
     pub cpp_std: Option<CppStd>,
     pub deps: Vec<Dependency>,
@@ -329,7 +346,7 @@ fn parse_manifest(source: &str) -> Result<Manifest> {
         };
         let key = key.to_string_lossy();
         match key.as_str() {
-            "name" | "version" | "c_std" | "cpp_std" | "deps" => {}
+            "name" | "version" | "type" | "c_std" | "cpp_std" | "deps" => {}
             "std" => bail!("field `std` was replaced by `c_std` and `cpp_std`"),
             _ => bail!("unknown field `{key}` in package.lua"),
         }
@@ -339,6 +356,14 @@ fn parse_manifest(source: &str) -> Result<Manifest> {
     validate_name(&name)?;
     let version = string_field(&table, "version")?.context("missing required field `version`")?;
     validate_version(&version)?;
+    let package_type = match string_field(&table, "type")? {
+        None => PackageType::Bin,
+        Some(value) => match value.as_str() {
+            "bin" => PackageType::Bin,
+            "lib" => PackageType::Lib,
+            _ => bail!("unsupported type `{value}` (expected `bin` or `lib`)"),
+        },
+    };
 
     let c_std = match string_field(&table, "c_std")? {
         None => None,
@@ -430,6 +455,7 @@ fn parse_manifest(source: &str) -> Result<Manifest> {
     Ok(Manifest {
         name,
         version,
+        package_type,
         c_std,
         cpp_std,
         deps: deps_out,
@@ -508,6 +534,20 @@ mod tests {
         assert_eq!(parsed.version, "0.1.0");
         assert_eq!(parsed.c_std, None);
         assert_eq!(parsed.cpp_std, Some(CppStd::Cpp20));
+    }
+
+    #[test]
+    fn parses_package_type() {
+        let bin = parse_manifest(&manifest(&format!(r#"{BASE}, type = "bin""#))).unwrap();
+        assert_eq!(bin.package_type, PackageType::Bin);
+        let default = parse_manifest(&manifest(BASE)).unwrap();
+        assert_eq!(default.package_type, PackageType::Bin);
+        let lib = parse_manifest(&manifest(&format!(r#"{BASE}, type = "lib""#))).unwrap();
+        assert_eq!(lib.package_type, PackageType::Lib);
+        let err = parse_manifest(&manifest(&format!(r#"{BASE}, type = "dll""#))).unwrap_err();
+        assert!(err.to_string().contains("unsupported type `dll`"));
+        let err = parse_manifest(&manifest(&format!(r#"{BASE}, type = 1"#))).unwrap_err();
+        assert!(err.to_string().contains("`type` must be a string"));
     }
 
     #[test]

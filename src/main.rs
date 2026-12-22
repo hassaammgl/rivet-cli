@@ -51,12 +51,18 @@ fn run() -> Result<()> {
         }
         Command::Build => {
             let root = build::find_root()?;
-            let exe = build::build(&root)?;
-            println!("Built {}", exe.display());
+            let built = build::build(&root)?;
+            println!("Built {}", built.path.display());
         }
         Command::Run => {
             let root = build::find_root()?;
-            let exe = build::build(&root)?;
+            let built = build::build(&root)?;
+            if built.package_type == manifest::PackageType::Lib {
+                anyhow::bail!(
+                    "this package is a library; `rivet run` requires an executable package"
+                );
+            }
+            let exe = built.path;
             let status = std::process::Command::new(&exe)
                 .current_dir(&root)
                 .status()
