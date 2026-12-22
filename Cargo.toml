@@ -1,0 +1,17 @@
+[package]
+name = "rivet_cli"
+version = "0.1.0"
+edition = "2024"
+description = "A package manager and build tool for C++"
+
+[[bin]]
+name = "rivet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,69 @@
+mod build;
+mod manifest;
+mod new;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "rivet",
+    version,
+    about = "A package manager and build tool for C++"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a new package
+    New {
+        /// Package name (also the directory to create)
+        name: String,
+        /// Create a C project instead of C++
+        #[arg(long)]
+        c: bool,
+    },
+    /// Build the current package
+    Build,
+    /// Build and run the current package
+    Run,
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::New { name, c } => {
+            let cwd = std::env::current_dir()?;
+            let lang = if c { new::Lang::C } else { new::Lang::Cpp };
+            let dir = new::new_project(&cwd, &name, lang)?;
+            println!("Created package `{name}` in {}", dir.display());
+        }
+        Command::Build => {
+            let root = build::find_root()?;
+            let exe = build::build(&root)?;
+            println!("Built {}", exe.display());
+        }
+        Command::Run => {
+            let root = build::find_root()?;
+            let exe = build::build(&root)?;
+            let status = std::process::Command::new(&exe)
+                .current_dir(&root)
+                .status()
+                .map_err(|err| anyhow::anyhow!("failed to run `{}`: {err}", exe.display()))?;
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+        }
+    }
+    Ok(())
+}
