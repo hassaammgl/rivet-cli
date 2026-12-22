@@ -180,13 +180,24 @@ fn write_files(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
+fn file_url(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('\\', "/");
+    if !text.starts_with('/') {
+        text.insert(0, '/');
+    }
+    if !text.ends_with('/') {
+        text.push('/');
+    }
+    format!("file://{text}")
+}
+
 fn dep_env(root: &Path, cache: &Path) -> Vec<(String, String)> {
-    let remotes = root.join("remotes");
+    let remotes = file_url(&root.join("remotes"));
     vec![
         ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
         (
             "GIT_CONFIG_KEY_0".to_string(),
-            format!("url.file://{}/.insteadOf", remotes.display()),
+            format!("url.{remotes}.insteadOf"),
         ),
         (
             "GIT_CONFIG_VALUE_0".to_string(),
@@ -778,7 +789,7 @@ fn dependency_with_same_or_older_requirement_compiles_with_project_standard() {
             ("include/compat_cpp.h", "long compat_cpp_version();\n"),
             (
                 "compat_cpp.cpp",
-                "#include \"compat_cpp.h\"\nlong compat_cpp_version() { return (long)__cplusplus; }\n",
+                "#include \"compat_cpp.h\"\nlong compat_cpp_version() {\n#ifdef _MSC_VER\n    return (long)_MSVC_LANG;\n#else\n    return (long)__cplusplus;\n#endif\n}\n",
             ),
         ],
         &["v1"],
@@ -803,7 +814,7 @@ fn dependency_with_same_or_older_requirement_compiles_with_project_standard() {
             ),
             (
                 "src/main.cpp",
-                "#include <iostream>\n#include \"compat_c.h\"\n#include \"compat_cpp.h\"\nextern \"C\" long app_c_version(void);\nint main() { std::cout << app_c_version() << ' ' << __cplusplus << ' ' << compat_c_version() << ' ' << compat_cpp_version() << '\\n'; }\n",
+                "#include <iostream>\n#include \"compat_c.h\"\n#include \"compat_cpp.h\"\nextern \"C\" long app_c_version(void);\nint main() {\n#ifdef _MSC_VER\n    constexpr long cpp_version = _MSVC_LANG;\n#else\n    constexpr long cpp_version = __cplusplus;\n#endif\n    std::cout << app_c_version() << ' ' << cpp_version << ' ' << compat_c_version() << ' ' << compat_cpp_version() << '\\n';\n}\n",
             ),
         ],
     );
@@ -972,12 +983,23 @@ fn builds_library_package_and_run_refuses_it() {
         stderr(&output),
         stdout(&output)
     );
-    let archive = lib.join("build").join("libmathlib.a");
-    assert!(archive.is_file(), "expected {}", archive.display());
+    let built = stdout(&output);
+    let built_line = built
+        .lines()
+        .find(|line| line.starts_with("Built "))
+        .unwrap_or_else(|| panic!("missing Built line in stdout: {built}"));
+    let archive = PathBuf::from(built_line.trim_start_matches("Built ").trim());
     assert!(
-        stdout(&output).contains("libmathlib.a"),
-        "{}",
-        stdout(&output)
+        archive.is_file(),
+        "expected built library {}",
+        archive.display()
+    );
+    assert!(
+        archive
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains("mathlib")),
+        "unexpected library path {}",
+        archive.display()
     );
     let cmake = fs::read_to_string(lib.join(".pkg/CMakeLists.txt")).unwrap();
     assert!(cmake.contains("add_library(mathlib STATIC ${RIVET_SOURCES})"));
@@ -1013,7 +1035,7 @@ fn builds_dependency_on_rivet_library_without_cmakelists() {
             ),
             (
                 "src/mathlib.cpp",
-                "#include \"mathlib.h\"\nint math_answer() { return 42; }\nlong math_cpp_version() { return (long)__cplusplus; }\n",
+                "#include \"mathlib.h\"\nint math_answer() { return 42; }\nlong math_cpp_version() {\n#ifdef _MSC_VER\n    return (long)_MSVC_LANG;\n#else\n    return (long)__cplusplus;\n#endif\n}\n",
             ),
         ],
         &["v1"],

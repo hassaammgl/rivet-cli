@@ -79,7 +79,11 @@ int main(void) {
 const CPP_STD_SOURCE: &str = r#"#include <iostream>
 
 int main() {
+#ifdef _MSC_VER
+    std::cout << _MSVC_LANG << '\n';
+#else
     std::cout << __cplusplus << '\n';
+#endif
     return 0;
 }
 "#;
