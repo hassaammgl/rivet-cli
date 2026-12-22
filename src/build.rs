@@ -32,6 +32,7 @@ pub fn build(root: &Path) -> Result<PathBuf> {
     let manifest = manifest::load(root)?;
     let langs = discover_languages(&root.join("src"))?;
     let cmake_file = generate_cmake(&manifest, &langs, root.join("include").is_dir())?;
+    let requested = standards_summary(&manifest, &langs);
 
     check_cmake_version()?;
 
@@ -53,7 +54,9 @@ pub fn build(root: &Path) -> Result<PathBuf> {
         .status()
         .context("failed to run `cmake` (CMake 3.25 or newer is required)")?;
     if !configure.success() {
-        bail!("CMake configure failed");
+        bail!(
+            "CMake configure failed (requested {requested}; rivet never falls back to an older standard)"
+        );
     }
     let compile = Command::new("cmake")
         .arg("--build")
@@ -61,7 +64,9 @@ pub fn build(root: &Path) -> Result<PathBuf> {
         .status()
         .context("failed to run `cmake --build`")?;
     if !compile.success() {
-        bail!("CMake build failed");
+        bail!(
+            "CMake build failed (requested {requested}; rivet never falls back to an older standard)"
+        );
     }
 
     let exe = build_dir.join(format!("{}{}", manifest.name, std::env::consts::EXE_SUFFIX));
@@ -142,15 +147,17 @@ fn generate_cmake(manifest: &Manifest, langs: &Languages, has_include: bool) -> 
         "project({} VERSION {} LANGUAGES {})\n\n",
         manifest.name, manifest.version, languages
     ));
+    out.push_str("set(CMAKE_C_STANDARD_REQUIRED ON)\n");
+    out.push_str("set(CMAKE_CXX_STANDARD_REQUIRED ON)\n\n");
     if let Some(std) = manifest.c_std.filter(|_| langs.c) {
         out.push_str(&format!(
-            "set(CMAKE_C_STANDARD {})\nset(CMAKE_C_STANDARD_REQUIRED ON)\nset(CMAKE_C_EXTENSIONS OFF)\n\n",
+            "set(CMAKE_C_STANDARD {})\nset(CMAKE_C_EXTENSIONS OFF)\n\n",
             std.cmake_number()
         ));
     }
     if let Some(std) = manifest.cpp_std.filter(|_| langs.cpp) {
         out.push_str(&format!(
-            "set(CMAKE_CXX_STANDARD {})\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(CMAKE_CXX_EXTENSIONS OFF)\n\n",
+            "set(CMAKE_CXX_STANDARD {})\nset(CMAKE_CXX_EXTENSIONS OFF)\n\n",
             std.cmake_number()
         ));
     }
@@ -178,6 +185,21 @@ fn generate_cmake(manifest: &Manifest, langs: &Languages, has_include: bool) -> 
         ));
     }
     Ok(out)
+}
+
+fn standards_summary(manifest: &Manifest, langs: &Languages) -> String {
+    let mut parts = Vec::new();
+    if langs.c
+        && let Some(std) = manifest.c_std
+    {
+        parts.push(format!("c_std = {}", std.label()));
+    }
+    if langs.cpp
+        && let Some(std) = manifest.cpp_std
+    {
+        parts.push(format!("cpp_std = {}", std.label()));
+    }
+    parts.join(", ")
 }
 
 fn check_cmake_version() -> Result<()> {
@@ -294,7 +316,7 @@ mod tests {
         assert!(cmake.contains("project(myapp VERSION 0.1.0 LANGUAGES CXX)"));
         assert!(cmake.contains("set(CMAKE_CXX_STANDARD 20)"));
         assert!(cmake.contains("src/*.cpp"));
-        assert!(!cmake.contains("CMAKE_C_STANDARD"));
+        assert!(!cmake.contains("set(CMAKE_C_STANDARD "));
         assert!(!cmake.contains("include"));
     }
 
@@ -314,7 +336,7 @@ mod tests {
         assert!(cmake.contains("set(CMAKE_C_STANDARD 17)"));
         assert!(cmake.contains("src/*.c"));
         assert!(cmake.contains("target_include_directories(capp PRIVATE"));
-        assert!(!cmake.contains("CMAKE_CXX_STANDARD"));
+        assert!(!cmake.contains("set(CMAKE_CXX_STANDARD "));
     }
 
     #[test]
@@ -326,6 +348,35 @@ mod tests {
         assert!(cmake.contains("set(CMAKE_CXX_STANDARD 23)"));
         assert!(cmake.contains("src/*.c"));
         assert!(cmake.contains("src/*.cpp"));
+    }
+
+    #[test]
+    fn generates_required_standards_on() {
+        let cases = [
+            (
+                manifest("capp", Some(CStd::C17), None),
+                Languages {
+                    c: true,
+                    cpp: false,
+                },
+            ),
+            (
+                manifest("app", None, Some(CppStd::Cpp20)),
+                Languages {
+                    c: false,
+                    cpp: true,
+                },
+            ),
+            (
+                manifest("mixed", Some(CStd::C11), Some(CppStd::Cpp23)),
+                Languages { c: true, cpp: true },
+            ),
+        ];
+        for (m, langs) in cases {
+            let cmake = generate_cmake(&m, &langs, false).unwrap();
+            assert!(cmake.contains("set(CMAKE_C_STANDARD_REQUIRED ON)"));
+            assert!(cmake.contains("set(CMAKE_CXX_STANDARD_REQUIRED ON)"));
+        }
     }
 
     #[test]

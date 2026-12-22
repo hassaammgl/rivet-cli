@@ -48,6 +48,16 @@ impl CStd {
         }
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            CStd::C90 => "c90",
+            CStd::C99 => "c99",
+            CStd::C11 => "c11",
+            CStd::C17 => "c17",
+            CStd::C23 => "c23",
+        }
+    }
+
     fn parse(value: &str) -> Option<Self> {
         match value {
             "c90" => Some(CStd::C90),
@@ -81,6 +91,18 @@ impl CppStd {
             CppStd::Cpp20 => 20,
             CppStd::Cpp23 => 23,
             CppStd::Cpp26 => 26,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CppStd::Cpp98 => "c++98",
+            CppStd::Cpp11 => "c++11",
+            CppStd::Cpp14 => "c++14",
+            CppStd::Cpp17 => "c++17",
+            CppStd::Cpp20 => "c++20",
+            CppStd::Cpp23 => "c++23",
+            CppStd::Cpp26 => "c++26",
         }
     }
 
