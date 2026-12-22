@@ -120,12 +120,28 @@ impl CppStd {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub name: String,
+    pub github: String,
+    pub tag: Option<String>,
+    pub commit: Option<String>,
+    pub target: String,
+}
+
+impl Dependency {
+    pub fn github_url(&self) -> String {
+        format!("https://github.com/{}.git", self.github)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub name: String,
     pub version: String,
     pub c_std: Option<CStd>,
     pub cpp_std: Option<CppStd>,
+    pub deps: Vec<Dependency>,
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -155,6 +171,103 @@ pub fn validate_version(version: &str) -> Result<()> {
     let valid_part = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     if parts.len() != 3 || !parts.iter().all(|part| valid_part(part)) {
         bail!("version `{version}` must be MAJOR.MINOR.PATCH with numeric parts");
+    }
+    Ok(())
+}
+
+pub fn validate_github(value: &str) -> Result<()> {
+    if value.starts_with('-') {
+        bail!("dependency github `{value}` must not start with `-`");
+    }
+    let mut parts = value.split('/');
+    let owner = parts.next().unwrap_or("");
+    let repo = parts.next().unwrap_or("");
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+        bail!("dependency github `{value}` must be in `owner/repo` form");
+    }
+    if owner.len() > 39
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        bail!("dependency github owner `{owner}` is not a valid GitHub owner name");
+    }
+    if repo.len() > 100
+        || repo.starts_with('-')
+        || repo == "."
+        || repo == ".."
+        || !repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!("dependency github repository `{repo}` is not a valid GitHub repository name");
+    }
+    Ok(())
+}
+
+pub fn validate_tag(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("dependency tag cannot be empty");
+    }
+    if value.starts_with('-') {
+        bail!("dependency tag `{value}` must not start with `-`");
+    }
+    if value.len() > 256 {
+        bail!("dependency tag is too long (maximum 256 characters)");
+    }
+    if value == "@"
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.ends_with('.')
+        || value.contains("//")
+        || value.contains("..")
+        || value.contains("@{")
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | '@' | '-'))
+    {
+        bail!("dependency tag `{value}` is not a valid git tag name");
+    }
+    for part in value.split('/') {
+        if part.starts_with('.') || part.ends_with(".lock") {
+            bail!("dependency tag `{value}` is not a valid git tag name");
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_commit(value: &str) -> Result<String> {
+    if value.starts_with('-') {
+        bail!("dependency commit `{value}` must not start with `-`");
+    }
+    if value.len() != 40 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("dependency commit `{value}` must be a full 40-character hexadecimal commit SHA");
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+pub fn validate_target(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("dependency target cannot be empty");
+    }
+    if value.starts_with('-') {
+        bail!("dependency target `{value}` must not start with `-`");
+    }
+    if value.len() > 128 {
+        bail!("dependency target is too long (maximum 128 characters)");
+    }
+    for part in value.split("::") {
+        if part.is_empty()
+            || !part
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
+        {
+            bail!("dependency target `{value}` is not a valid CMake target name");
+        }
     }
     Ok(())
 }
@@ -242,21 +355,84 @@ fn parse_manifest(source: &str) -> Result<Manifest> {
         })?),
     };
 
+    let mut deps_out = Vec::new();
     match table.get::<Value>("deps").map_err(lua_error)? {
         Value::Nil => {}
         Value::Table(deps) => {
-            if deps.pairs::<Value, Value>().next().is_some() {
-                bail!("dependencies are not supported yet");
+            for pair in deps.pairs::<Value, Value>() {
+                let (key, value) = pair.map_err(lua_error)?;
+                let Value::String(key) = key else {
+                    bail!("dependency names must be strings");
+                };
+                let name = key.to_str().map_err(lua_error)?.to_string();
+                validate_name(&name)
+                    .with_context(|| format!("invalid dependency name `{name}`"))?;
+                let Value::Table(dep) = value else {
+                    bail!(
+                        "dependency `{name}` must be a table, got {}",
+                        value.type_name()
+                    );
+                };
+                for field in dep.pairs::<Value, Value>() {
+                    let (field, _) = field.map_err(lua_error)?;
+                    let Value::String(field) = field else {
+                        bail!("fields of dependency `{name}` must be strings");
+                    };
+                    let field = field.to_string_lossy();
+                    match field.as_str() {
+                        "github" | "tag" | "commit" | "target" => {}
+                        _ => bail!("unknown field `{field}` in dependency `{name}`"),
+                    }
+                }
+                let github = string_field(&dep, "github")
+                    .with_context(|| format!("invalid dependency `{name}`"))?
+                    .with_context(|| format!("dependency `{name}` is missing field `github`"))?;
+                validate_github(&github).with_context(|| format!("invalid dependency `{name}`"))?;
+                let target = string_field(&dep, "target")
+                    .with_context(|| format!("invalid dependency `{name}`"))?
+                    .with_context(|| format!("dependency `{name}` is missing field `target`"))?;
+                validate_target(&target).with_context(|| format!("invalid dependency `{name}`"))?;
+                let tag = string_field(&dep, "tag")
+                    .with_context(|| format!("invalid dependency `{name}`"))?;
+                let commit = string_field(&dep, "commit")
+                    .with_context(|| format!("invalid dependency `{name}`"))?;
+                let (tag, commit) = match (tag, commit) {
+                    (Some(tag), None) => {
+                        validate_tag(&tag)
+                            .with_context(|| format!("invalid dependency `{name}`"))?;
+                        (Some(tag), None)
+                    }
+                    (None, Some(commit)) => {
+                        let commit = validate_commit(&commit)
+                            .with_context(|| format!("invalid dependency `{name}`"))?;
+                        (None, Some(commit))
+                    }
+                    (Some(_), Some(_)) => {
+                        bail!("dependency `{name}` must set exactly one of `tag` or `commit`")
+                    }
+                    (None, None) => {
+                        bail!("dependency `{name}` must set either `tag` or `commit`")
+                    }
+                };
+                deps_out.push(Dependency {
+                    name,
+                    github,
+                    tag,
+                    commit,
+                    target,
+                });
             }
         }
         other => bail!("`deps` must be a table, got {}", other.type_name()),
     }
+    deps_out.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(Manifest {
         name,
         version,
         c_std,
         cpp_std,
+        deps: deps_out,
     })
 }
 
@@ -398,10 +574,205 @@ mod tests {
             r#"name = "myapp", version = "0.1.0", deps = { foo = {} }"#,
         ))
         .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("dependencies are not supported yet")
+        assert!(err.to_string().contains("missing field `github`"));
+
+        let err = parse_manifest(&manifest(r#"name = "myapp", version = "0.1.0", deps = 5"#))
+            .unwrap_err();
+        assert!(err.to_string().contains("`deps` must be a table"));
+    }
+
+    fn with_deps(dep_body: &str) -> String {
+        format!(
+            r#"return {{ name = "myapp", version = "0.1.0", cpp_std = "c++20", deps = {{ {dep_body} }} }}"#
+        )
+    }
+
+    #[test]
+    fn parses_dependencies() {
+        let src = r#"return {
+  name = "myapp",
+  version = "0.1.0",
+  cpp_std = "c++20",
+  deps = {
+    fmt = { github = "fmtlib/fmt", tag = "release/11.0.2", target = "fmt" },
+    exact = { github = "owner/repo", commit = "ABCDEF0123456789ABCDEF0123456789ABCDEF01", target = "ns::exact" },
+  },
+}"#;
+        let parsed = parse_manifest(src).unwrap();
+        assert_eq!(parsed.deps.len(), 2);
+        assert_eq!(parsed.deps[0].name, "exact");
+        assert_eq!(parsed.deps[0].github, "owner/repo");
+        assert_eq!(parsed.deps[0].tag, None);
+        assert_eq!(
+            parsed.deps[0].commit.as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef01")
         );
+        assert_eq!(parsed.deps[0].target, "ns::exact");
+        assert_eq!(parsed.deps[1].name, "fmt");
+        assert_eq!(parsed.deps[1].tag.as_deref(), Some("release/11.0.2"));
+        assert_eq!(parsed.deps[1].target, "fmt");
+    }
+
+    #[test]
+    fn rejects_invalid_dependency_names_and_shapes() {
+        let cases = [
+            (
+                r#"["-dep"] = { github = "owner/repo", tag = "v1", target = "dep" }"#,
+                "dependency",
+            ),
+            (
+                r#"["../dep"] = { github = "owner/repo", tag = "v1", target = "dep" }"#,
+                "dependency",
+            ),
+            (
+                r#"[1] = { github = "owner/repo", tag = "v1", target = "dep" }"#,
+                "names must be strings",
+            ),
+            (r#"bad = "x""#, "must be a table"),
+            (
+                r#"bad = { github = "owner/repo", tag = "v1", target = "dep", extra = 1 }"#,
+                "unknown field `extra`",
+            ),
+            (
+                r#"bad = { tag = "v1", target = "dep" }"#,
+                "missing field `github`",
+            ),
+            (
+                r#"bad = { github = "owner/repo", tag = "v1" }"#,
+                "missing field `target`",
+            ),
+            (
+                r#"bad = { github = "owner/repo", tag = "v1", commit = "0123456789abcdef0123456789abcdef01234567", target = "dep" }"#,
+                "exactly one",
+            ),
+            (
+                r#"bad = { github = "owner/repo", target = "dep" }"#,
+                "either `tag` or `commit`",
+            ),
+        ];
+        for (body, expected) in cases {
+            let err = parse_manifest(&with_deps(body)).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains(expected), "{body}: unexpected error: {text}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_dependency_github_values() {
+        let bad = [
+            "-owner/repo",
+            "owner/-repo",
+            "owner",
+            "owner/repo/extra",
+            "owner//repo",
+            "/repo",
+            "owner/",
+            "owner/re po",
+            "owner/..",
+            "https://github.com/owner/repo",
+            "owner/repo?x=1",
+            "owner/repo;id",
+            "owner/re\npo",
+        ];
+        for github in bad {
+            let github_lua = github.replace('\n', "\\n").replace('"', "\\\"");
+            let body =
+                format!(r#"bad = {{ github = "{github_lua}", tag = "v1", target = "dep" }}"#);
+            let err = parse_manifest(&with_deps(&body)).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("github"),
+                "{github:?}: unexpected error: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_dependency_tags_and_commits() {
+        let bad_tags = [
+            "-v1",
+            "",
+            "v1..2",
+            "v1 with space",
+            "v1;id",
+            "v1\n",
+            "^v1",
+            "v1~2",
+            "v1:2",
+            "v1?",
+            "v1*",
+            "v1[0]",
+            "v1\\2",
+            ".hidden",
+            "release/.hidden",
+            "release/v1.lock",
+            "v1.lock",
+            "a//b",
+            "a/",
+            "/a",
+            "v1.",
+            "v1@{0}",
+            "v1$HOME",
+            "v1'quote",
+        ];
+        for tag in bad_tags {
+            let tag_lua = tag
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('"', "\\\"");
+            let body =
+                format!(r#"bad = {{ github = "owner/repo", tag = "{tag_lua}", target = "dep" }}"#);
+            let err = parse_manifest(&with_deps(&body)).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("tag"), "{tag:?}: unexpected error: {text}");
+        }
+
+        let bad_commits = [
+            "-0123456789abcdef0123456789abcdef01234567",
+            "0123456789abcdef0123456789abcdef0123456",
+            "0123456789abcdef0123456789abcdef012345678",
+            "0123456789abcdef0123456789abcdef0123456g",
+            "HEAD",
+            "",
+        ];
+        for commit in bad_commits {
+            let body = format!(
+                r#"bad = {{ github = "owner/repo", commit = "{commit}", target = "dep" }}"#
+            );
+            let err = parse_manifest(&with_deps(&body)).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("commit"),
+                "{commit:?}: unexpected error: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_dependency_targets() {
+        for target in [
+            "-fmt",
+            "",
+            "fmt;id",
+            "fmt x",
+            "fmt)",
+            "${CMAKE_CXX_STANDARD}",
+            "ns::",
+            "::fmt",
+            "fmt::x::",
+            "fmt::x y",
+            "fmt$x",
+            "fmt/x",
+        ] {
+            let body =
+                format!(r#"bad = {{ github = "owner/repo", tag = "v1", target = "{target}" }}"#);
+            let err = parse_manifest(&with_deps(&body)).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("target"),
+                "{target:?}: unexpected error: {text}"
+            );
+        }
     }
 
     #[test]

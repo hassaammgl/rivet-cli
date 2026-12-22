@@ -1,4 +1,5 @@
 mod build;
+mod deps;
 mod manifest;
 mod new;
 
