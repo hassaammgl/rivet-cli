@@ -143,9 +143,11 @@ static PROBES: OnceLock<Mutex<HashMap<(&'static str, &'static str), StdProbe>>> 
 
 fn probe_standard(kind: &'static str, label: &'static str) -> StdProbe {
     let cache = PROBES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap();
-    if let Some(cached) = guard.get(&(kind, label)) {
-        return cached.clone();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&(kind, label)) {
+            return cached.clone();
+        }
     }
     let root = temp_dir(&format!("probe-{kind}-{}", label.replace('+', "pp")));
     if kind == "c" {
@@ -168,8 +170,11 @@ fn probe_standard(kind: &'static str, label: &'static str) -> StdProbe {
             panic!("{kind} {label}: compiler printed non-numeric standard macro {raw:?}")
         });
         let floor = std_floor(label);
+        // Some compilers accept a C standard selection without defining
+        // __STDC_VERSION__ (MSVC maps C99 to its default C mode), so zero
+        // means the macro is unreported rather than a silent fallback.
         assert!(
-            value >= floor,
+            (kind == "c" && value == 0) || value >= floor,
             "{kind} {label}: macro {value} is below {floor} (standard fell back?)"
         );
         StdProbe {
@@ -191,7 +196,10 @@ fn probe_standard(kind: &'static str, label: &'static str) -> StdProbe {
         }
     };
     fs::remove_dir_all(&root).unwrap();
-    guard.insert((kind, label), result.clone());
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((kind, label), result.clone());
     result
 }
 
