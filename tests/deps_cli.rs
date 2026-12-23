@@ -1136,6 +1136,303 @@ fn rivet_library_dependency_with_newer_standard_fails_clearly() {
 }
 
 #[test]
+fn c_rivet_library_builds_inside_cpp_only_app() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("c-lib-in-cpp-app");
+    let cache = root.join("cache");
+    LocalRepo::create(
+        &root,
+        "acme",
+        "cmathlib",
+        &[
+            (
+                "package.lua",
+                "return {\n  name = \"cmathlib\",\n  version = \"0.1.0\",\n  type = \"lib\",\n  c_std = \"c11\",\n  deps = {},\n}\n",
+            ),
+            (
+                "include/cmathlib.h",
+                "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint cmathlib_answer(void);\n#ifdef __cplusplus\n}\n#endif\n",
+            ),
+            (
+                "src/cmathlib.c",
+                "#include \"cmathlib.h\"\nint cmathlib_answer(void) { return 42; }\n",
+            ),
+        ],
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    cmathlib = { github = "acme/cmathlib", tag = "v1", target = "cmathlib" },
+  },
+}
+"#,
+        &[(
+            "src/main.cpp",
+            "#include <iostream>\n#include \"cmathlib.h\"\nint main() { std::cout << cmathlib_answer() << '\\n'; }\n",
+        )],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["run"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    assert_eq!(last_line(&output), "42");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn rivet_library_with_own_deps_is_rejected_clearly() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("rivet-lib-own-deps");
+    let cache = root.join("cache");
+    LocalRepo::create(
+        &root,
+        "acme",
+        "withdeps",
+        &[
+            (
+                "package.lua",
+                "return {\n  name = \"withdeps\",\n  version = \"0.1.0\",\n  type = \"lib\",\n  cpp_std = \"c++17\",\n  deps = {\n    helper = { github = \"acme/helper\", tag = \"v1\", target = \"helper\" },\n  },\n}\n",
+            ),
+            ("include/withdeps.h", "int withdeps_value();\n"),
+            (
+                "src/withdeps.cpp",
+                "#include \"withdeps.h\"\nint withdeps_value() { return 1; }\n",
+            ),
+        ],
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    withdeps = { github = "acme/withdeps", tag = "v1", target = "withdeps" },
+  },
+}
+"#,
+        &[("src/main.cpp", "int main() { return 0; }\n")],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["build"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(combined.contains("not supported yet"), "output: {combined}");
+    assert!(combined.contains("withdeps"), "output: {combined}");
+    assert!(!app.join(".pkg").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn root_library_with_own_deps_is_rejected_clearly() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("root-lib-own-deps");
+    let cache = root.join("cache");
+    make_value_repo(&root, "helper", 1);
+    let lib = root.join("lib");
+    write_project(
+        &lib,
+        r#"return {
+  name = "mylib",
+  version = "0.1.0",
+  type = "lib",
+  cpp_std = "c++17",
+  deps = {
+    helper = { github = "acme/helper", tag = "v1", target = "helper" },
+  },
+}
+"#,
+        &[
+            ("include/mylib.h", "int mylib_value();\n"),
+            (
+                "src/mylib.cpp",
+                "#include \"mylib.h\"\nint mylib_value() { return 1; }\n",
+            ),
+        ],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&lib, &["build"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(combined.contains("not supported yet"), "output: {combined}");
+    assert!(!lib.join(".pkg").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn standard_requirement_in_generator_expression_is_detected() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("genex-standard");
+    let cache = root.join("cache");
+    LocalRepo::create(
+        &root,
+        "acme",
+        "genexdep",
+        &[
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.25)\nproject(genexdep LANGUAGES CXX)\nadd_library(genexdep STATIC dep.cpp)\ntarget_compile_features(genexdep PUBLIC \"$<$<CONFIG:Debug>:cxx_std_20>\")\n",
+            ),
+            ("dep.cpp", "int dep_value() { return 1; }\n"),
+        ],
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    genexdep = { github = "acme/genexdep", tag = "v1", target = "genexdep" },
+  },
+}
+"#,
+        &[("src/main.cpp", "int main() { return 0; }\n")],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["build"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(
+        combined.contains("dependency `genexdep` needs cpp_std = c++20"),
+        "output: {combined}"
+    );
+    assert!(
+        combined.contains("project has cpp_std = c++17"),
+        "output: {combined}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn fetch_works_from_plain_cmake_project_without_src() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("fetch-plain-cmake");
+    let cache = root.join("cache");
+    let cmakelists = "cmake_minimum_required(VERSION 3.25)\nproject(greeter LANGUAGES CXX)\nadd_library(greeter STATIC greeter.cpp)\ntarget_include_directories(greeter PUBLIC include)\n";
+    let (_, sha) = LocalRepo::create(
+        &root,
+        "acme",
+        "greeter",
+        &[
+            ("CMakeLists.txt", cmakelists),
+            ("include/greeter.h", "const char* greeting();\n"),
+            (
+                "greeter.cpp",
+                "#include \"greeter.h\"\nconst char* greeting() { return \"hello from dep\"; }\n",
+            ),
+        ],
+        &["v1"],
+    );
+    let app = root.join("plain");
+    write_project(
+        &app,
+        r#"return {
+  name = "plainapp",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    greeter = { github = "acme/greeter", tag = "v1", target = "greeter" },
+  },
+}
+"#,
+        &[
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.25)\nproject(plainapp LANGUAGES CXX)\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(CMAKE_CXX_EXTENSIONS OFF)\ninclude(\"${CMAKE_CURRENT_SOURCE_DIR}/.pkg/deps.cmake\")\nadd_executable(plainapp main.cpp)\ntarget_link_libraries(plainapp PRIVATE ${RIVET_DEP_TARGETS})\n",
+            ),
+            (
+                "main.cpp",
+                "#include <iostream>\n#include \"greeter.h\"\nint main() { std::cout << greeting() << '\\n'; }\n",
+            ),
+        ],
+    );
+    assert!(
+        !app.join("src").exists(),
+        "plain CMake project has no rivet src/"
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    assert_eq!(lock_commit(&app, "greeter"), sha);
+    let deps_cmake = fs::read_to_string(app.join(".pkg/deps.cmake")).unwrap();
+    assert!(deps_cmake.contains("add_subdirectory"), "{deps_cmake}");
+    assert!(deps_cmake.contains("\"greeter\""), "{deps_cmake}");
+    assert!(!app.join(".pkg/CMakeLists.txt").exists());
+
+    let build = app.join("plain-build");
+    let configure = Command::new("cmake")
+        .current_dir(&app)
+        .args([
+            "-S",
+            ".",
+            "-B",
+            "plain-build",
+            "-G",
+            "Ninja",
+            "-DCMAKE_BUILD_TYPE=Debug",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        configure.status.success(),
+        "configure stderr: {}\nstdout: {}",
+        stderr(&configure),
+        stdout(&configure)
+    );
+    let compile = Command::new("cmake")
+        .args(["--build"])
+        .arg(&build)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "build stderr: {}\nstdout: {}",
+        stderr(&compile),
+        stdout(&compile)
+    );
+    let exe = build.join(format!("plainapp{}", std::env::consts::EXE_SUFFIX));
+    let run = Command::new(&exe).output().unwrap();
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    assert_eq!(last_line(&run), "hello from dep");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 #[ignore = "requires internet access to github.com"]
 fn real_fmtlib_fmt_dependency() {
     if !have_build_tools() {

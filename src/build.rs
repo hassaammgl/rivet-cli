@@ -20,6 +20,28 @@ pub struct BuildResult {
     pub package_type: PackageType,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildProfile {
+    Debug,
+    Release,
+}
+
+impl BuildProfile {
+    fn dir_name(self) -> &'static str {
+        match self {
+            BuildProfile::Debug => "debug",
+            BuildProfile::Release => "release",
+        }
+    }
+
+    fn cmake_build_type(self) -> &'static str {
+        match self {
+            BuildProfile::Debug => "Debug",
+            BuildProfile::Release => "Release",
+        }
+    }
+}
+
 pub fn find_root() -> Result<PathBuf> {
     let start = std::env::current_dir().context("cannot determine current directory")?;
     for dir in start.ancestors() {
@@ -33,15 +55,10 @@ pub fn find_root() -> Result<PathBuf> {
     )
 }
 
-pub fn build(root: &Path) -> Result<BuildResult> {
+pub fn build(root: &Path, profile: BuildProfile) -> Result<BuildResult> {
     validate_project_path(root)?;
     let manifest = manifest::load(root)?;
-    if manifest.package_type == PackageType::Lib && !root.join("include").is_dir() {
-        bail!(
-            "library package `{}` must have a public `include` directory for its headers",
-            manifest.name
-        );
-    }
+    validate_library_package(root, &manifest)?;
     let langs = discover_languages(&root.join("src"))?;
     validate_language_standards(&manifest, &langs)?;
     let requested = standards_summary(&manifest, &langs);
@@ -50,7 +67,6 @@ pub fn build(root: &Path) -> Result<BuildResult> {
     check_cmake_version()?;
     let prepared = deps::prepare(root, &manifest)?;
     let cmake_file = generate_cmake(&manifest, &langs, root.join("include").is_dir(), &prepared)?;
-    let deps_file = generate_deps_cmake(&manifest, &prepared)?;
 
     let pkg_dir = root.join(".pkg");
     fs::create_dir_all(&pkg_dir)
@@ -58,21 +74,9 @@ pub fn build(root: &Path) -> Result<BuildResult> {
     let cmake_path = pkg_dir.join("CMakeLists.txt");
     fs::write(&cmake_path, cmake_file)
         .with_context(|| format!("cannot write `{}`", cmake_path.display()))?;
-    let deps_path = pkg_dir.join("deps.cmake");
-    fs::write(&deps_path, deps_file)
-        .with_context(|| format!("cannot write `{}`", deps_path.display()))?;
-    for dep in &prepared {
-        if let Some(library_name) = &dep.rivet_library {
-            fs::create_dir_all(&dep.cmake_dir)
-                .with_context(|| format!("cannot create `{}`", dep.cmake_dir.display()))?;
-            let wrapper_path = dep.cmake_dir.join("CMakeLists.txt");
-            let wrapper = generate_rivet_library_cmake(library_name, &dep.dir);
-            fs::write(&wrapper_path, wrapper)
-                .with_context(|| format!("cannot write `{}`", wrapper_path.display()))?;
-        }
-    }
+    write_dependency_files(root, &manifest, &prepared)?;
 
-    let build_dir = root.join("build");
+    let build_dir = root.join("build").join(profile.dir_name());
     let configure = Command::new("cmake")
         .arg("-S")
         .arg(&pkg_dir)
@@ -80,6 +84,7 @@ pub fn build(root: &Path) -> Result<BuildResult> {
         .arg(&build_dir)
         .arg("-G")
         .arg("Ninja")
+        .arg(format!("-DCMAKE_BUILD_TYPE={}", profile.cmake_build_type()))
         .status()
         .context("failed to run `cmake` (CMake 3.25 or newer is required)")?;
     if !configure.success() {
@@ -117,6 +122,58 @@ pub fn build(root: &Path) -> Result<BuildResult> {
     })
 }
 
+pub fn fetch(root: &Path) -> Result<()> {
+    validate_project_path(root)?;
+    let manifest = manifest::load(root)?;
+    validate_library_package(root, &manifest)?;
+    deps::validate_lock(root)?;
+    let prepared = deps::prepare(root, &manifest)?;
+    write_dependency_files(root, &manifest, &prepared)
+}
+
+fn validate_library_package(root: &Path, manifest: &Manifest) -> Result<()> {
+    if manifest.package_type == PackageType::Lib {
+        if !manifest.deps.is_empty() {
+            bail!(
+                "library package `{}` has its own dependencies; library dependencies are not supported yet",
+                manifest.name
+            );
+        }
+        if !root.join("include").is_dir() {
+            bail!(
+                "library package `{}` must have a public `include` directory for its headers",
+                manifest.name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_dependency_files(
+    root: &Path,
+    manifest: &Manifest,
+    prepared: &[PreparedDep],
+) -> Result<()> {
+    let deps_file = generate_deps_cmake(manifest, prepared)?;
+    let pkg_dir = root.join(".pkg");
+    fs::create_dir_all(&pkg_dir)
+        .with_context(|| format!("cannot create `{}`", pkg_dir.display()))?;
+    let deps_path = pkg_dir.join("deps.cmake");
+    fs::write(&deps_path, deps_file)
+        .with_context(|| format!("cannot write `{}`", deps_path.display()))?;
+    for dep in prepared {
+        if let Some(library_name) = &dep.rivet_library {
+            fs::create_dir_all(&dep.cmake_dir)
+                .with_context(|| format!("cannot create `{}`", dep.cmake_dir.display()))?;
+            let wrapper_path = dep.cmake_dir.join("CMakeLists.txt");
+            let wrapper = generate_rivet_library_cmake(library_name, dep, manifest);
+            fs::write(&wrapper_path, wrapper)
+                .with_context(|| format!("cannot write `{}`", wrapper_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn find_static_library(build_dir: &Path, name: &str) -> Result<PathBuf> {
     let candidates = [
         build_dir.join(format!("lib{name}.a")),
@@ -133,11 +190,22 @@ fn find_static_library(build_dir: &Path, name: &str) -> Result<PathBuf> {
     )
 }
 
-fn generate_rivet_library_cmake(library_name: &str, source_dir: &Path) -> String {
-    let src = source_dir.join("src");
-    let include = cmake_quoted(&source_dir.join("include").to_string_lossy());
+fn generate_rivet_library_cmake(
+    library_name: &str,
+    dep: &PreparedDep,
+    project: &Manifest,
+) -> String {
+    let src = dep.dir.join("src");
+    let langs = discover_languages(&src).unwrap_or_default();
+    let include = cmake_quoted(&dep.dir.join("include").to_string_lossy());
     let mut out = String::new();
     out.push_str("# Generated by rivet. Do not edit.\n");
+    if langs.c {
+        out.push_str("enable_language(C)\n");
+    }
+    if langs.cpp {
+        out.push_str("enable_language(CXX)\n");
+    }
     out.push_str("file(GLOB_RECURSE RIVET_LIBRARY_SOURCES CONFIGURE_DEPENDS\n");
     for ext in ["c", "cc", "cpp", "cxx"] {
         let pattern = src.join(format!("*.{ext}"));
@@ -153,6 +221,30 @@ fn generate_rivet_library_cmake(library_name: &str, source_dir: &Path) -> String
     out.push_str(&format!(
         "target_include_directories({library_name} PUBLIC {include})\n"
     ));
+    let mut props = Vec::new();
+    if langs.c
+        && let Some(std) = project.c_std.or(dep.rivet_c_std)
+    {
+        props.push(format!("C_STANDARD {}", std.cmake_number()));
+        props.push("C_STANDARD_REQUIRED ON".to_string());
+        props.push("C_EXTENSIONS OFF".to_string());
+    }
+    if langs.cpp
+        && let Some(std) = project.cpp_std.or(dep.rivet_cpp_std)
+    {
+        props.push(format!("CXX_STANDARD {}", std.cmake_number()));
+        props.push("CXX_STANDARD_REQUIRED ON".to_string());
+        props.push("CXX_EXTENSIONS OFF".to_string());
+    }
+    if !props.is_empty() {
+        out.push_str(&format!(
+            "set_target_properties({library_name} PROPERTIES\n"
+        ));
+        for prop in props {
+            out.push_str(&format!("    {prop}\n"));
+        }
+        out.push_str(")\n");
+    }
     out
 }
 
@@ -506,16 +598,17 @@ function(rivet_check_dependency name dir)
       get_target_property(items "${actual}" ${prop})
       if(items)
         foreach(item IN LISTS items)
-          if(item MATCHES "^c_std_(.+)$")
-            set(parsed "c${CMAKE_MATCH_1}")
-          elseif(item MATCHES "^cxx_std_(.+)$")
-            set(parsed "c++${CMAKE_MATCH_1}")
-          else()
-            continue()
-          endif()
-          if(NOT parsed STREQUAL "")
+          string(REGEX MATCHALL "(cxx_std_[0-9]+|c_std_[0-9]+)" matches "${item}")
+          foreach(feature IN LISTS matches)
+            if(feature MATCHES "^cxx_std_(.+)$")
+              set(parsed "c++${CMAKE_MATCH_1}")
+            elseif(feature MATCHES "^c_std_(.+)$")
+              set(parsed "c${CMAKE_MATCH_1}")
+            else()
+              continue()
+            endif()
             rivet_require_std("${parsed}")
-          endif()
+          endforeach()
         endforeach()
       endif()
     endforeach()

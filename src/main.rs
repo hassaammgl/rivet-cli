@@ -28,9 +28,19 @@ enum Command {
         c: bool,
     },
     /// Build the current package
-    Build,
+    Build {
+        /// Build with optimizations (Release profile)
+        #[arg(long)]
+        release: bool,
+    },
     /// Build and run the current package
-    Run,
+    Run {
+        /// Build and run with optimizations (Release profile)
+        #[arg(long)]
+        release: bool,
+    },
+    /// Resolve dependencies and write package.lock and .pkg/deps.cmake
+    Fetch,
 }
 
 fn main() {
@@ -49,14 +59,24 @@ fn run() -> Result<()> {
             let dir = new::new_project(&cwd, &name, lang)?;
             println!("Created package `{name}` in {}", dir.display());
         }
-        Command::Build => {
+        Command::Build { release } => {
             let root = build::find_root()?;
-            let built = build::build(&root)?;
+            let profile = if release {
+                build::BuildProfile::Release
+            } else {
+                build::BuildProfile::Debug
+            };
+            let built = build::build(&root, profile)?;
             println!("Built {}", built.path.display());
         }
-        Command::Run => {
+        Command::Run { release } => {
             let root = build::find_root()?;
-            let built = build::build(&root)?;
+            let profile = if release {
+                build::BuildProfile::Release
+            } else {
+                build::BuildProfile::Debug
+            };
+            let built = build::build(&root, profile)?;
             if built.package_type == manifest::PackageType::Lib {
                 anyhow::bail!(
                     "this package is a library; `rivet run` requires an executable package"
@@ -70,6 +90,11 @@ fn run() -> Result<()> {
             if !status.success() {
                 std::process::exit(status.code().unwrap_or(1));
             }
+        }
+        Command::Fetch => {
+            let root = build::find_root()?;
+            build::fetch(&root)?;
+            println!("Fetched dependencies in {}", root.display());
         }
     }
     Ok(())

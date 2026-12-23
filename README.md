@@ -8,8 +8,11 @@ cargo test
 cargo run -- new myapp          # C++ project (cpp_std = "c++20")
 cargo run -- new capp --c       # C project (c_std = "c17")
 cd myapp
-rivet build
-rivet run
+rivet build                 # Debug build in build/debug/
+rivet run                   # Debug build and run
+rivet build --release       # Release build in build/release/
+rivet run --release         # Release build and run
+rivet fetch                 # Resolve dependencies and write .pkg/deps.cmake
 ```
 
 ## Standards
@@ -34,7 +37,8 @@ dependency needs a newer standard than the project, the build stops with an
 error naming the dependency, the standard it needs, and the project standard.
 Otherwise `.pkg/deps.cmake` isolates dependency CMake scopes, removes standard
 flags from dependency interfaces, and applies the project standard to the
-dependency targets themselves.
+dependency targets themselves. Standard requirements inside CMake generator
+expressions are detected too, so they cannot be silently dropped.
 
 ## GitHub dependencies (direct dependencies only)
 
@@ -53,17 +57,31 @@ return {
 }
 ```
 
+Packages are named before any files or commands are written. Besides invalid
+and platform-reserved names (such as Windows device names), names reserved by
+CMake (`all`, `clean`, `help`, `install`, `test`, `package`, `package_source`,
+`preinstall`, `edit_cache`, `rebuild_cache`, `list_install_components`,
+`ALL_BUILD`, `ZERO_CHECK`, `RUN_TESTS`, and similar) are rejected.
+
 Dependency names, `owner/repo`, tags, commits and targets are validated before
-any path or command is used; values starting with `-` are rejected. A dependency
-repo must either have a root `CMakeLists.txt` defining the requested target, or
-be a rivet library package (a `package.lua` with `type = "lib"` and public
-headers in `include/`) exposing its package name as the target. Both are added
-with `add_subdirectory` and linked into the project.
+any path or command is used; values starting with `-` are rejected; dependency
+targets cannot use CMake-reserved names either. A dependency repo must either
+have a root `CMakeLists.txt` defining the requested target, or be a rivet
+library package (a `package.lua` with `type = "lib"` and public headers in
+`include/`) exposing its package name as the target. Both are added with
+`add_subdirectory` and linked into the project.
 
 `rivet build` writes `package.lock`, which stores the full resolved commit SHA
 for each direct dependency. A locked commit is reused even if the tag moves.
 If `package.lua` changes, only the changed dependency entry is re-resolved;
 other locked entries stay pinned.
+
+`rivet fetch` resolves dependencies and writes `package.lock` and
+`.pkg/deps.cmake` without requiring a `src/` directory or running CMake. Plain
+CMake projects can include `.pkg/deps.cmake` and link `${RIVET_DEP_TARGETS}`.
+Use `rivet build --release` / `rivet run --release` for a Release build in a
+separate `build/release/` directory; the default profile is Debug in
+`build/debug/`.
 
 Downloads go into a shared cache (download to a temporary folder, then atomic
 rename to `<cache>/github/<owner>/<repo>/<commit>`). Override the cache location
@@ -91,10 +109,10 @@ return {
 }
 ```
 
-`rivet build` produces the library archive under `build/`; `rivet run` rejects
-library packages because they have no executable. Another rivet project can
-depend on a rivet library repository directly (even when it has no
-`CMakeLists.txt`):
+`rivet build` produces the library archive under `build/debug/` (or
+`build/release/` with `--release`); `rivet run` rejects library packages because
+they have no executable. Another rivet project can depend on a rivet library
+repository directly (even when it has no `CMakeLists.txt`):
 
 ```lua
 deps = {
@@ -103,6 +121,10 @@ deps = {
 ```
 
 The dependency's package name (`mathlib`) is the generated CMake target; its
-`include/` directory is exported to the dependent project. The library is
-compiled using the depending project's standards. If the library's `package.lua`
-declares a newer standard than the project, rivet stops with an error.
+`include/` directory is exported to the dependent project. The generated
+wrapper enables the languages actually used by the library, so a C rivet library
+builds inside a C++-only application. The library is compiled using the
+depending project's standards. If the library's `package.lua` declares a newer
+standard than the project, rivet stops with an error. Library dependencies do
+not yet support their own `deps`; rivet reports a clear "not supported yet"
+error instead of silently ignoring them.

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{self, Dependency, Manifest, PackageType};
+use crate::manifest::{self, CStd, CppStd, Dependency, Manifest, PackageType};
 
 const LOCK_VERSION: u32 = 1;
 
@@ -49,6 +49,8 @@ pub struct PreparedDep {
     pub dir: PathBuf,
     pub cmake_dir: PathBuf,
     pub rivet_library: Option<String>,
+    pub rivet_c_std: Option<CStd>,
+    pub rivet_cpp_std: Option<CppStd>,
 }
 
 pub fn validate_lock(root: &Path) -> Result<()> {
@@ -93,8 +95,11 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<Vec<PreparedDep>> {
                 dep.name, dep.github, entry.commit
             )
         })?;
-        let (cmake_dir, rivet_library) = if dir.join("CMakeLists.txt").is_file() {
-            (dir.clone(), None)
+        let (cmake_dir, rivet_library, rivet_c_std, rivet_cpp_std) = if dir
+            .join("CMakeLists.txt")
+            .is_file()
+        {
+            (dir.clone(), None, None, None)
         } else if dir.join("package.lua").is_file() {
             let library = manifest::load(&dir).with_context(|| {
                 format!(
@@ -107,7 +112,7 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<Vec<PreparedDep>> {
                 .join(".pkg")
                 .join("rivet-deps")
                 .join(format!("{}-{}", dep.name, entry.commit));
-            (wrapper, Some(library.name))
+            (wrapper, Some(library.name), library.c_std, library.cpp_std)
         } else {
             bail!(
                 "dependency `{}` ({}) has no CMakeLists.txt at its root and no package.lua; rivet dependencies must be CMake projects or rivet libraries",
@@ -123,6 +128,8 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<Vec<PreparedDep>> {
             dir,
             cmake_dir,
             rivet_library,
+            rivet_c_std,
+            rivet_cpp_std,
         });
     }
 
@@ -145,6 +152,11 @@ fn prepare_rivet_library(
             library.package_type.label()
         );
     }
+    if !library.deps.is_empty() {
+        bail!(
+            "rivet library dependency `{dep_name}` has its own dependencies; library dependencies are not supported yet"
+        );
+    }
     if !dir.join("include").is_dir() {
         bail!(
             "rivet library dependency `{dep_name}` ({}) has no include directory; public headers must be in include/",
@@ -152,38 +164,24 @@ fn prepare_rivet_library(
         );
     }
     if let Some(needed) = library.c_std
-        && project
-            .c_std
-            .is_none_or(|have| needed.cmake_number() > have.cmake_number())
+        && let Some(have) = project.c_std
+        && needed.cmake_number() > have.cmake_number()
     {
-        match project.c_std {
-            Some(have) => bail!(
-                "dependency `{dep_name}` needs c_std = {}, but project has c_std = {}",
-                needed.label(),
-                have.label()
-            ),
-            None => bail!(
-                "dependency `{dep_name}` needs c_std = {}, but package.lua does not set c_std",
-                needed.label()
-            ),
-        }
+        bail!(
+            "dependency `{dep_name}` needs c_std = {}, but project has c_std = {}",
+            needed.label(),
+            have.label()
+        );
     }
     if let Some(needed) = library.cpp_std
-        && project
-            .cpp_std
-            .is_none_or(|have| needed.cmake_number() > have.cmake_number())
+        && let Some(have) = project.cpp_std
+        && needed.cmake_number() > have.cmake_number()
     {
-        match project.cpp_std {
-            Some(have) => bail!(
-                "dependency `{dep_name}` needs cpp_std = {}, but project has cpp_std = {}",
-                needed.label(),
-                have.label()
-            ),
-            None => bail!(
-                "dependency `{dep_name}` needs cpp_std = {}, but package.lua does not set cpp_std",
-                needed.label()
-            ),
-        }
+        bail!(
+            "dependency `{dep_name}` needs cpp_std = {}, but project has cpp_std = {}",
+            needed.label(),
+            have.label()
+        );
     }
     Ok(())
 }
@@ -304,19 +302,30 @@ fn ensure_cached(cache: &Path, dep: &Dependency, commit: &str) -> Result<PathBuf
     let temp_dir = create_temp_dir(&parent)?;
     let guard = TempDirGuard::new(temp_dir.clone());
     fetch_commit(&temp_dir, &dep.github_url(), commit)?;
-    match fs::rename(&temp_dir, &final_dir) {
-        Ok(()) => {
-            guard.defuse();
-            Ok(final_dir)
+    let mut last_err = None;
+    for attempt in 0..50 {
+        match fs::rename(&temp_dir, &final_dir) {
+            Ok(()) => {
+                guard.defuse();
+                return Ok(final_dir);
+            }
+            Err(err) => {
+                if final_dir.is_dir() {
+                    return Ok(final_dir);
+                }
+                last_err = Some(err);
+                if attempt + 1 < 50 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
         }
-        Err(_) if final_dir.is_dir() => Ok(final_dir),
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "cannot move downloaded dependency into cache at `{}`",
-                final_dir.display()
-            )
-        }),
     }
+    Err(last_err.expect("rename was attempted")).with_context(|| {
+        format!(
+            "cannot move downloaded dependency into cache at `{}`",
+            final_dir.display()
+        )
+    })
 }
 
 fn create_temp_dir(parent: &Path) -> Result<PathBuf> {

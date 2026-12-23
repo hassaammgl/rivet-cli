@@ -14,6 +14,27 @@ const RESERVED_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
+const CMAKE_RESERVED_NAMES: &[&str] = &[
+    "all",
+    "all_build",
+    "clean",
+    "depend",
+    "help",
+    "install",
+    "pre_install",
+    "preinstall",
+    "test",
+    "package",
+    "package_source",
+    "edit_cache",
+    "rebuild_cache",
+    "list_install_components",
+    "cmake_force",
+    "cmakefiles",
+    "cmake_check_build_system",
+    "zero_check",
+    "run_tests",
+];
 const FORBIDDEN_GLOBALS: &[&str] = &[
     "os",
     "io",
@@ -177,8 +198,12 @@ pub fn validate_name(name: &str) -> Result<()> {
     {
         bail!("package name `{name}` may only contain ASCII letters, digits, `-` and `_`");
     }
-    if RESERVED_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+    let lower = name.to_ascii_lowercase();
+    if RESERVED_NAMES.contains(&lower.as_str()) {
         bail!("package name `{name}` is reserved on Windows");
+    }
+    if CMAKE_RESERVED_NAMES.contains(&lower.as_str()) {
+        bail!("package name `{name}` is reserved by CMake");
     }
     Ok(())
 }
@@ -272,6 +297,9 @@ pub fn validate_target(value: &str) -> Result<()> {
     }
     if value.len() > 128 {
         bail!("dependency target is too long (maximum 128 characters)");
+    }
+    if CMAKE_RESERVED_NAMES.contains(&value.to_ascii_lowercase().as_str()) {
+        bail!("dependency target `{value}` is reserved by CMake");
     }
     for part in value.split("::") {
         if part.is_empty()
@@ -513,6 +541,34 @@ mod tests {
             long.as_str(),
         ] {
             assert!(validate_name(name).is_err(), "{name:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_cmake_reserved_names() {
+        for name in [
+            "all",
+            "clean",
+            "help",
+            "install",
+            "test",
+            "package",
+            "package_source",
+            "preinstall",
+            "pre_install",
+            "all_build",
+            "cmake_check_build_system",
+            "edit_cache",
+            "rebuild_cache",
+            "list_install_components",
+            "ALL",
+            "Test",
+        ] {
+            let err = validate_name(name).unwrap_err();
+            assert!(
+                err.to_string().contains("reserved"),
+                "{name}: unexpected error: {err}"
+            );
         }
     }
 
@@ -803,6 +859,10 @@ mod tests {
             "fmt::x y",
             "fmt$x",
             "fmt/x",
+            "all",
+            "install",
+            "test",
+            "ALL_BUILD",
         ] {
             let body =
                 format!(r#"bad = {{ github = "owner/repo", tag = "v1", target = "{target}" }}"#);
