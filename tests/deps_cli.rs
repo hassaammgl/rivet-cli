@@ -2230,3 +2230,1037 @@ fn real_fmtlib_fmt_dependency() {
     assert!(cached_repo(&cache, "fmtlib", "fmt", sha).is_dir());
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn pre_one_zero_different_minor_tags_conflict_with_both_chains() {
+    let root = temp_dir("pre1-minor-conflict");
+    let cache = root.join("cache");
+    let (d, _) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["v0.1.0"],
+    );
+    let d9 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 9; }\n",
+        )],
+        "minor 9",
+    );
+    d.tag("v0.9.0", &d9);
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v0.1.0\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "c",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v0.9.0\", target = \"d\" },\n  },\n",
+        "int c_value();\n",
+        "src/c.cpp",
+        "#include \"c.h\"\nint c_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    c = { github = "acme/c", tag = "v1", target = "c" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(combined.contains("app -> b -> d"), "output: {combined}");
+    assert!(combined.contains("app -> c -> d"), "output: {combined}");
+    assert!(combined.contains("v0.1.0"), "output: {combined}");
+    assert!(combined.contains("v0.9.0"), "output: {combined}");
+    assert!(combined.contains("acme/d"), "output: {combined}");
+    assert!(combined.contains("conflict"), "output: {combined}");
+    assert!(!app.join(".pkg").exists());
+    assert!(!app.join("package.lock").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn pre_one_zero_same_minor_patch_tags_choose_highest() {
+    let root = temp_dir("pre1-same-minor");
+    let cache = root.join("cache");
+    let (d, _) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["v0.1.0"],
+    );
+    let d13 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 13; }\n",
+        )],
+        "patch three",
+    );
+    d.tag("v0.1.3", &d13);
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v0.1.0\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "c",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v0.1.3\", target = \"d\" },\n  },\n",
+        "int c_value();\n",
+        "src/c.cpp",
+        "#include \"c.h\"\nint c_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    c = { github = "acme/c", tag = "v1", target = "c" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["d"]["tag"], "v0.1.3");
+    assert_eq!(lock["packages"]["d"]["commit"], d13);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn pre_one_zero_root_override_warns_with_both_versions_and_chain() {
+    let root = temp_dir("pre1-root-override-warning");
+    let cache = root.join("cache");
+    let (d, _) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["v0.1.0"],
+    );
+    let d9 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 9; }\n",
+        )],
+        "minor 9",
+    );
+    d.tag("v0.9.0", &d9);
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v0.1.0\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    d = { github = "acme/d", tag = "v0.9.0", target = "d" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(combined.contains("warning"), "output: {combined}");
+    assert!(combined.contains("v0.9.0"), "output: {combined}");
+    assert!(combined.contains("v0.1.0"), "output: {combined}");
+    assert!(combined.contains("app -> b -> d"), "output: {combined}");
+    assert!(combined.contains("acme/d"), "output: {combined}");
+    assert_eq!(lock_commit(&app, "d"), d9);
+    assert_eq!(read_lock(&app)["packages"]["d"]["tag"], "v0.9.0");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn root_package_name_does_not_count_in_cycle_detection() {
+    let root = temp_dir("root-name-cycle");
+    let cache = root.join("cache");
+    make_library_repo(
+        &root,
+        "app",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int dep_app_value();\n",
+        "src/app.cpp",
+        "#include \"app.h\"\nint dep_app_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    app = { github = \"acme/app\", tag = \"v1\", target = \"app\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app-project");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["b"]["deps"]["app"], "app");
+    assert_eq!(lock["packages"]["app"]["github"], "acme/app");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn add_preserves_comments_and_formatting_and_updates_lock() {
+    let root = temp_dir("add-preserve");
+    let cache = root.join("cache");
+    let (_, alpha_sha) = make_library_repo(
+        &root,
+        "alpha",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int alpha_value();\n",
+        "src/alpha.cpp",
+        "#include \"alpha.h\"\nint alpha_value() { return 1; }\n",
+        &["v1"],
+    );
+    let (_, beta_sha) = make_library_repo(
+        &root,
+        "beta",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int beta_value();\n",
+        "src/beta.cpp",
+        "#include \"beta.h\"\nint beta_value() { return 2; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    let original = r#"-- Top comment
+return {
+  name = "app", -- app comment
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    -- alpha stays
+    alpha = { github = "acme/alpha", tag = "v1", target = "alpha" },
+  },
+}
+"#;
+    write_project(&app, original, &[]);
+    let env = dep_env(&root, &cache);
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(
+        fetch.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&fetch),
+        stdout(&fetch)
+    );
+    assert_eq!(lock_commit(&app, "alpha"), alpha_sha);
+
+    let added = rivet(
+        &app,
+        &["add", "acme/beta", "--tag", "v1", "--target", "beta"],
+        &env,
+    );
+    assert!(
+        added.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&added),
+        stdout(&added)
+    );
+    let manifest = fs::read_to_string(app.join("package.lua")).unwrap();
+    assert!(manifest.contains("-- Top comment"), "{manifest}");
+    assert!(
+        manifest.contains("name = \"app\", -- app comment"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("-- alpha stays"), "{manifest}");
+    assert!(
+        manifest.contains("alpha = { github = \"acme/alpha\", tag = \"v1\", target = \"alpha\" },"),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("beta = { github = \"acme/beta\", tag = \"v1\", target = \"beta\" },"),
+        "{manifest}"
+    );
+    assert_eq!(lock_commit(&app, "alpha"), alpha_sha);
+    assert_eq!(lock_commit(&app, "beta"), beta_sha);
+    let deps_cmake = fs::read_to_string(app.join(".pkg/deps.cmake")).unwrap();
+    assert!(deps_cmake.contains("\"beta\""), "{deps_cmake}");
+
+    // A failed add must leave package.lua and package.lock byte-identical.
+    let manifest_before = fs::read(app.join("package.lua")).unwrap();
+    let lock_before = fs::read(app.join("package.lock")).unwrap();
+    let failed = rivet(
+        &app,
+        &["add", "acme/missing", "--tag", "v1", "--target", "missing"],
+        &env,
+    );
+    assert!(!failed.status.success());
+    assert_eq!(fs::read(app.join("package.lua")).unwrap(), manifest_before);
+    assert_eq!(fs::read(app.join("package.lock")).unwrap(), lock_before);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn remove_preserves_comments_and_formatting_and_updates_lock() {
+    let root = temp_dir("remove-preserve");
+    let cache = root.join("cache");
+    let (_, alpha_sha) = make_library_repo(
+        &root,
+        "alpha",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int alpha_value();\n",
+        "src/alpha.cpp",
+        "#include \"alpha.h\"\nint alpha_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "beta",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int beta_value();\n",
+        "src/beta.cpp",
+        "#include \"beta.h\"\nint beta_value() { return 2; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"-- Top comment
+return {
+  name = "app", -- app comment
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    -- alpha stays
+    alpha = { github = "acme/alpha", tag = "v1", target = "alpha" },
+    -- beta goes away
+    beta = { github = "acme/beta", tag = "v1", target = "beta" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(
+        fetch.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&fetch),
+        stdout(&fetch)
+    );
+
+    let removed = rivet(&app, &["remove", "beta"], &env);
+    assert!(
+        removed.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&removed),
+        stdout(&removed)
+    );
+    let manifest = fs::read_to_string(app.join("package.lua")).unwrap();
+    assert!(manifest.contains("-- Top comment"), "{manifest}");
+    assert!(
+        manifest.contains("name = \"app\", -- app comment"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("-- alpha stays"), "{manifest}");
+    assert!(
+        manifest.contains("alpha = { github = \"acme/alpha\", tag = \"v1\", target = \"alpha\" },"),
+        "{manifest}"
+    );
+    assert!(!manifest.contains("acme/beta"), "{manifest}");
+    let lock = read_lock(&app);
+    assert!(lock["packages"].get("beta").is_none());
+    assert_eq!(lock["packages"]["alpha"]["commit"], alpha_sha);
+    let deps_cmake = fs::read_to_string(app.join(".pkg/deps.cmake")).unwrap();
+    assert!(!deps_cmake.contains("\"beta\""), "{deps_cmake}");
+
+    let manifest_before = fs::read(app.join("package.lua")).unwrap();
+    let lock_before = fs::read(app.join("package.lock")).unwrap();
+    let failed = rivet(&app, &["remove", "missing"], &env);
+    assert!(!failed.status.success());
+    assert_eq!(fs::read(app.join("package.lua")).unwrap(), manifest_before);
+    assert_eq!(fs::read(app.join("package.lock")).unwrap(), lock_before);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn add_and_remove_stop_with_manual_line_when_manifest_not_editable() {
+    let root = temp_dir("add-remove-manual");
+    let cache = root.join("cache");
+    make_library_repo(
+        &root,
+        "alpha",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int alpha_value();\n",
+        "src/alpha.cpp",
+        "#include \"alpha.h\"\nint alpha_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "beta",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int beta_value();\n",
+        "src/beta.cpp",
+        "#include \"beta.h\"\nint beta_value() { return 2; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    alpha = { github = "acme/alpha", tag = "v1", target = "alpha" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(fetch.status.success(), "stderr: {}", stderr(&fetch));
+
+    let manifest_with_dynamic_deps = r#"local deps = {
+  alpha = { github = "acme/alpha", tag = "v1", target = "alpha" },
+}
+return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = deps,
+}
+"#;
+    fs::write(app.join("package.lua"), manifest_with_dynamic_deps).unwrap();
+    let manifest_before = fs::read(app.join("package.lua")).unwrap();
+    let lock_before = fs::read(app.join("package.lock")).unwrap();
+
+    let add = rivet(
+        &app,
+        &["add", "acme/beta", "--tag", "v1", "--target", "beta"],
+        &env,
+    );
+    assert!(!add.status.success());
+    let add_text = normalized(&format!("{}\n{}", stdout(&add), stderr(&add)));
+    assert!(add_text.contains("line 8"), "output: {add_text}");
+    assert!(add_text.contains("deps = deps"), "output: {add_text}");
+    assert!(add_text.contains("by hand"), "output: {add_text}");
+    assert_eq!(fs::read(app.join("package.lua")).unwrap(), manifest_before);
+    assert_eq!(fs::read(app.join("package.lock")).unwrap(), lock_before);
+
+    let remove = rivet(&app, &["remove", "alpha"], &env);
+    assert!(!remove.status.success());
+    let remove_text = normalized(&format!("{}\n{}", stdout(&remove), stderr(&remove)));
+    assert!(remove_text.contains("line 8"), "output: {remove_text}");
+    assert!(remove_text.contains("deps = deps"), "output: {remove_text}");
+    assert!(remove_text.contains("by hand"), "output: {remove_text}");
+    assert_eq!(fs::read(app.join("package.lua")).unwrap(), manifest_before);
+    assert_eq!(fs::read(app.join("package.lock")).unwrap(), lock_before);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn update_moves_only_to_compatible_newer_tags() {
+    let root = temp_dir("update-compatible");
+    let cache = root.join("cache");
+    let (upd, _) = make_library_repo(
+        &root,
+        "upd",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int upd_value();\n",
+        "src/upd.cpp",
+        "#include \"upd.h\"\nint upd_value() { return 1; }\n",
+        &["v1.0.0"],
+    );
+    let v12 = upd.commit(
+        &[(
+            "src/upd.cpp",
+            "#include \"upd.h\"\nint upd_value() { return 2; }\n",
+        )],
+        "v1.2",
+    );
+    upd.tag("v1.2.0", &v12);
+    let v20 = upd.commit(
+        &[(
+            "src/upd.cpp",
+            "#include \"upd.h\"\nint upd_value() { return 3; }\n",
+        )],
+        "v2",
+    );
+    upd.tag("v2.0.0", &v20);
+    let v15 = upd.commit(
+        &[(
+            "src/upd.cpp",
+            "#include \"upd.h\"\nint upd_value() { return 5; }\n",
+        )],
+        "v1.5",
+    );
+    upd.tag("v1.5.0", &v15);
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"-- update comment
+return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    -- pin comment
+    upd = { github = "acme/upd", tag = "v1.0.0", target = "upd" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(fetch.status.success(), "stderr: {}", stderr(&fetch));
+
+    let update = rivet(&app, &["update"], &env);
+    assert!(
+        update.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&update),
+        stdout(&update)
+    );
+    let manifest = fs::read_to_string(app.join("package.lua")).unwrap();
+    assert!(manifest.contains("-- update comment"), "{manifest}");
+    assert!(manifest.contains("-- pin comment"), "{manifest}");
+    assert!(manifest.contains("tag = \"v1.5.0\""), "{manifest}");
+    assert!(!manifest.contains("tag = \"v2.0.0\""), "{manifest}");
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["upd"]["tag"], "v1.5.0");
+    assert_eq!(lock["packages"]["upd"]["commit"], v15);
+
+    // A second update has no compatible newer tag to move to.
+    let manifest_after = fs::read(app.join("package.lua")).unwrap();
+    let lock_after = fs::read(app.join("package.lock")).unwrap();
+    let again = rivet(&app, &["update"], &env);
+    assert!(
+        again.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&again),
+        stdout(&again)
+    );
+    assert_eq!(fs::read(app.join("package.lua")).unwrap(), manifest_after);
+    assert_eq!(fs::read(app.join("package.lock")).unwrap(), lock_after);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn update_named_dependency_only() {
+    let root = temp_dir("update-named");
+    let cache = root.join("cache");
+    let (alpha, _) = make_library_repo(
+        &root,
+        "alpha",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int alpha_value();\n",
+        "src/alpha.cpp",
+        "#include \"alpha.h\"\nint alpha_value() { return 1; }\n",
+        &["v1.0.0"],
+    );
+    let a11 = alpha.commit(
+        &[(
+            "src/alpha.cpp",
+            "#include \"alpha.h\"\nint alpha_value() { return 11; }\n",
+        )],
+        "alpha 1.1",
+    );
+    alpha.tag("v1.1.0", &a11);
+    let (beta, _) = make_library_repo(
+        &root,
+        "beta",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int beta_value();\n",
+        "src/beta.cpp",
+        "#include \"beta.h\"\nint beta_value() { return 1; }\n",
+        &["v1.0.0"],
+    );
+    let b11 = beta.commit(
+        &[(
+            "src/beta.cpp",
+            "#include \"beta.h\"\nint beta_value() { return 11; }\n",
+        )],
+        "beta 1.1",
+    );
+    beta.tag("v1.1.0", &b11);
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    alpha = { github = "acme/alpha", tag = "v1.0.0", target = "alpha" },
+    beta = { github = "acme/beta", tag = "v1.0.0", target = "beta" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(fetch.status.success(), "stderr: {}", stderr(&fetch));
+
+    let update = rivet(&app, &["update", "alpha"], &env);
+    assert!(
+        update.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&update),
+        stdout(&update)
+    );
+    let manifest = fs::read_to_string(app.join("package.lua")).unwrap();
+    assert!(
+        manifest
+            .contains("alpha = { github = \"acme/alpha\", tag = \"v1.1.0\", target = \"alpha\" }"),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("beta = { github = \"acme/beta\", tag = \"v1.0.0\", target = \"beta\" }"),
+        "{manifest}"
+    );
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["alpha"]["tag"], "v1.1.0");
+    assert_eq!(lock["packages"]["alpha"]["commit"], a11);
+    assert_eq!(lock["packages"]["beta"]["tag"], "v1.0.0");
+
+    let update_beta = rivet(&app, &["update", "beta"], &env);
+    assert!(
+        update_beta.status.success(),
+        "stderr: {}",
+        stderr(&update_beta)
+    );
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["beta"]["tag"], "v1.1.0");
+    assert_eq!(lock["packages"]["beta"]["commit"], b11);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn update_respects_pre_one_zero_compatibility() {
+    let root = temp_dir("update-pre1");
+    let cache = root.join("cache");
+    let (pre, _) = make_library_repo(
+        &root,
+        "pre",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int pre_value();\n",
+        "src/pre.cpp",
+        "#include \"pre.h\"\nint pre_value() { return 1; }\n",
+        &["v0.1.0"],
+    );
+    let v014 = pre.commit(
+        &[(
+            "src/pre.cpp",
+            "#include \"pre.h\"\nint pre_value() { return 14; }\n",
+        )],
+        "0.1.4",
+    );
+    pre.tag("v0.1.4", &v014);
+    let v020 = pre.commit(
+        &[(
+            "src/pre.cpp",
+            "#include \"pre.h\"\nint pre_value() { return 20; }\n",
+        )],
+        "0.2.0",
+    );
+    pre.tag("v0.2.0", &v020);
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    pre = { github = "acme/pre", tag = "v0.1.0", target = "pre" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(fetch.status.success(), "stderr: {}", stderr(&fetch));
+    let update = rivet(&app, &["update"], &env);
+    assert!(
+        update.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&update),
+        stdout(&update)
+    );
+    let manifest = fs::read_to_string(app.join("package.lua")).unwrap();
+    assert!(manifest.contains("tag = \"v0.1.4\""), "{manifest}");
+    assert!(!manifest.contains("v0.2.0"), "{manifest}");
+    assert_eq!(lock_commit(&app, "pre"), v014);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn update_updates_transitive_compatible_tags_and_persists() {
+    let root = temp_dir("update-transitive");
+    let cache = root.join("cache");
+    let (d, _) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["v1.0.0"],
+    );
+    let d11 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 11; }\n",
+        )],
+        "d 1.1",
+    );
+    d.tag("v1.1.0", &d11);
+    let d20 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 20; }\n",
+        )],
+        "d 2.0",
+    );
+    d.tag("v2.0.0", &d20);
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v1.0.0\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\n#include \"d.h\"\nint b_value() { return d_value() + 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    let original = r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+  },
+}
+"#;
+    write_project(&app, original, &[]);
+    let env = dep_env(&root, &cache);
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(fetch.status.success(), "stderr: {}", stderr(&fetch));
+    assert_eq!(read_lock(&app)["packages"]["d"]["tag"], "v1.0.0");
+
+    let update = rivet(&app, &["update"], &env);
+    assert!(
+        update.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&update),
+        stdout(&update)
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("package.lua")).unwrap(),
+        original
+    );
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["d"]["tag"], "v1.1.0");
+    assert_eq!(lock["packages"]["d"]["commit"], d11);
+
+    fs::remove_dir_all(root.join("remotes")).unwrap();
+    fs::remove_dir_all(root.join("git-work")).unwrap();
+    let offline = rivet(&app, &["fetch"], &env);
+    assert!(
+        offline.status.success(),
+        "offline fetch stderr: {}\nstdout: {}",
+        stderr(&offline),
+        stdout(&offline)
+    );
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["d"]["tag"], "v1.1.0");
+    assert_eq!(lock["packages"]["d"]["commit"], d11);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn update_stops_with_manual_line_and_keeps_files_unchanged() {
+    let root = temp_dir("update-manual");
+    let cache = root.join("cache");
+    let (upd, _) = make_library_repo(
+        &root,
+        "upd",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int upd_value();\n",
+        "src/upd.cpp",
+        "#include \"upd.h\"\nint upd_value() { return 1; }\n",
+        &["v1.0.0"],
+    );
+    let v11 = upd.commit(
+        &[(
+            "src/upd.cpp",
+            "#include \"upd.h\"\nint upd_value() { return 11; }\n",
+        )],
+        "1.1",
+    );
+    upd.tag("v1.1.0", &v11);
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    upd = { github = "acme/upd", tag = "v1.0.0", target = "upd" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(fetch.status.success(), "stderr: {}", stderr(&fetch));
+
+    let dynamic = r#"local deps = {
+  upd = { github = "acme/upd", tag = "v1.0.0", target = "upd" },
+}
+return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = deps,
+}
+"#;
+    fs::write(app.join("package.lua"), dynamic).unwrap();
+    let manifest_before = fs::read(app.join("package.lua")).unwrap();
+    let lock_before = fs::read(app.join("package.lock")).unwrap();
+    let update = rivet(&app, &["update"], &env);
+    assert!(!update.status.success());
+    let text = normalized(&format!("{}\n{}", stdout(&update), stderr(&update)));
+    assert!(text.contains("line 8"), "output: {text}");
+    assert!(text.contains("deps = deps"), "output: {text}");
+    assert!(text.contains("by hand"), "output: {text}");
+    assert_eq!(fs::read(app.join("package.lua")).unwrap(), manifest_before);
+    assert_eq!(fs::read(app.join("package.lock")).unwrap(), lock_before);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn lockfile_is_identical_across_fresh_parallel_downloads() {
+    let root = temp_dir("parallel-deterministic");
+    for name in ["one", "two", "three", "four", "five", "six"] {
+        make_library_repo(
+            &root,
+            name,
+            "  cpp_std = \"c++17\",\n  deps = {},\n",
+            &format!("int {name}_value();\n"),
+            &format!("src/{name}.cpp"),
+            &format!("#include \"{name}.h\"\nint {name}_value() {{ return 1; }}\n"),
+            &["v1"],
+        );
+    }
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    one = { github = "acme/one", tag = "v1", target = "one" },
+    two = { github = "acme/two", tag = "v1", target = "two" },
+    three = { github = "acme/three", tag = "v1", target = "three" },
+    four = { github = "acme/four", tag = "v1", target = "four" },
+    five = { github = "acme/five", tag = "v1", target = "five" },
+    six = { github = "acme/six", tag = "v1", target = "six" },
+  },
+}
+"#,
+        &[],
+    );
+    let env1 = dep_env(&root, &root.join("cache1"));
+    let first = rivet(&app, &["fetch"], &env1);
+    assert!(
+        first.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&first),
+        stdout(&first)
+    );
+    let lock1 = fs::read_to_string(app.join("package.lock")).unwrap();
+    assert_eq!(read_lock(&app)["packages"].as_object().unwrap().len(), 6);
+
+    fs::remove_file(app.join("package.lock")).unwrap();
+    fs::remove_dir_all(app.join(".pkg")).unwrap();
+    let env2 = dep_env(&root, &root.join("cache2"));
+    let second = rivet(&app, &["fetch"], &env2);
+    assert!(
+        second.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&second),
+        stdout(&second)
+    );
+    let lock2 = fs::read_to_string(app.join("package.lock")).unwrap();
+    assert_eq!(lock1, lock2);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_downloads_are_bounded_and_concurrent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("parallel-bounded");
+    for name in ["one", "two", "three", "four"] {
+        make_library_repo(
+            &root,
+            name,
+            "  cpp_std = \"c++17\",\n  deps = {},\n",
+            &format!("int {name}_value();\n"),
+            &format!("src/{name}.cpp"),
+            &format!("#include \"{name}.h\"\nint {name}_value() {{ return 1; }}\n"),
+            &["v1"],
+        );
+    }
+    let real_git = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(real_git.status.success());
+    let real_git = String::from_utf8_lossy(&real_git.stdout).trim().to_string();
+    let wrapper_dir = root.join("bin");
+    fs::create_dir_all(&wrapper_dir).unwrap();
+    let wrapper = wrapper_dir.join("git");
+    let script = format!(
+        "#!/bin/sh\ncount=0\nfor arg in \"$@\"; do\n  if [ \"$arg\" = fetch ]; then count=1; fi\ndone\nif [ \"$count\" = 1 ]; then\n  mkdir -p \"$RIVET_TEST_ACTIVE\"\n  touch \"$RIVET_TEST_ACTIVE/$$\"\n  n=$(ls -1 \"$RIVET_TEST_ACTIVE\" | wc -l | tr -d ' ')\n  printf '%s\\n' \"$n\" >> \"$RIVET_TEST_LOG\"\n  sleep 0.4\n  rm -f \"$RIVET_TEST_ACTIVE/$$\"\nfi\nexec '{}' \"$@\"\n",
+        real_git.replace('\'', "'\\''")
+    );
+    fs::write(&wrapper, script).unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    one = { github = "acme/one", tag = "v1", target = "one" },
+    two = { github = "acme/two", tag = "v1", target = "two" },
+    three = { github = "acme/three", tag = "v1", target = "three" },
+    four = { github = "acme/four", tag = "v1", target = "four" },
+  },
+}
+"#,
+        &[],
+    );
+    let active = root.join("active");
+    let log = root.join("fetch-counts.log");
+    let mut env = dep_env(&root, &root.join("cache"));
+    env.push((
+        "PATH".to_string(),
+        format!(
+            "{}:{}",
+            wrapper_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    ));
+    env.push((
+        "RIVET_TEST_ACTIVE".to_string(),
+        active.display().to_string(),
+    ));
+    env.push(("RIVET_TEST_LOG".to_string(), log.display().to_string()));
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(
+        fetch.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&fetch),
+        stdout(&fetch)
+    );
+    let counts = fs::read_to_string(&log).unwrap();
+    let counts: Vec<usize> = counts
+        .lines()
+        .map(|line| line.trim().parse().unwrap())
+        .collect();
+    assert!(!counts.is_empty());
+    let max = *counts.iter().max().unwrap();
+    assert!(max >= 2, "downloads did not overlap: {counts:?}");
+    assert!(max <= 4, "too many downloads at once: {counts:?}");
+    fs::remove_dir_all(&root).unwrap();
+}

@@ -13,6 +13,7 @@ use crate::manifest::{self, CStd, CppStd, Dependency, Manifest, PackageType};
 const LOCK_VERSION: u32 = 1;
 const MAX_RESOLUTION_PASSES: usize = 64;
 const MAX_GRAPH_REQUESTS: usize = 100_000;
+const MAX_PARALLEL_DOWNLOADS: usize = 4;
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -23,14 +24,14 @@ struct LockFile {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct LockEntry {
-    github: String,
+pub(crate) struct LockEntry {
+    pub(crate) github: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tag: Option<String>,
-    commit: String,
+    pub(crate) tag: Option<String>,
+    pub(crate) commit: String,
     /// Edges from this package to its resolved dependencies: name -> target.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    deps: BTreeMap<String, String>,
+    pub(crate) deps: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,13 +142,53 @@ struct NameInfo {
     chain: Vec<String>,
 }
 
+struct Selection {
+    choice: VersionChoice,
+    warnings: Vec<String>,
+}
+
 pub fn validate_lock(root: &Path) -> Result<()> {
     load_lock(root).map(|_| ())
 }
 
 pub fn prepare(root: &Path, manifest: &Manifest) -> Result<PreparedGraph> {
     let locked = load_lock(root)?;
-    let original = locked.clone();
+    let (graph, new_lock) = resolve_graph(root, manifest, &locked, &BTreeMap::new())?;
+    if new_lock != locked {
+        write_lock(root, &new_lock)?;
+    }
+    Ok(graph)
+}
+
+pub(crate) fn load_lock_map(root: &Path) -> Result<BTreeMap<String, LockEntry>> {
+    load_lock(root)
+}
+
+pub(crate) fn resolve_graph(
+    root: &Path,
+    manifest: &Manifest,
+    locked: &BTreeMap<String, LockEntry>,
+    forced_tags: &BTreeMap<String, String>,
+) -> Result<(PreparedGraph, BTreeMap<String, LockEntry>)> {
+    resolve_graph_with_warnings(root, manifest, locked, forced_tags, true)
+}
+
+pub(crate) fn resolve_graph_quiet(
+    root: &Path,
+    manifest: &Manifest,
+    locked: &BTreeMap<String, LockEntry>,
+    forced_tags: &BTreeMap<String, String>,
+) -> Result<(PreparedGraph, BTreeMap<String, LockEntry>)> {
+    resolve_graph_with_warnings(root, manifest, locked, forced_tags, false)
+}
+
+fn resolve_graph_with_warnings(
+    root: &Path,
+    manifest: &Manifest,
+    locked: &BTreeMap<String, LockEntry>,
+    forced_tags: &BTreeMap<String, String>,
+    emit_warnings: bool,
+) -> Result<(PreparedGraph, BTreeMap<String, LockEntry>)> {
     let cache = cache_dir()?;
     let cache = if cache.is_absolute() {
         cache
@@ -158,16 +199,31 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<PreparedGraph> {
     };
     validate_cache_path(&cache)?;
 
+    let mut forced = BTreeMap::new();
+    for (github, tag) in forced_tags {
+        manifest::validate_tag(tag)
+            .with_context(|| format!("invalid update tag `{tag}` for `{github}`"))?;
+        forced.insert(github.clone(), VersionChoice::Tag(tag.clone()));
+    }
+
     let mut state = ResolveState::default();
     let mut selections: BTreeMap<String, VersionChoice> = BTreeMap::new();
     let mut final_pass = None;
+    let mut warnings = Vec::new();
     for _ in 0..MAX_RESOLUTION_PASSES {
-        let pass = run_pass(manifest, &locked, &cache, &selections, &mut state)?;
+        let pass = run_pass(manifest, locked, &cache, &selections, &mut state, &forced)?;
         let mut next = BTreeMap::new();
+        let mut pass_warnings = Vec::new();
         for (github, requests) in &pass.requests_by_repo {
-            next.insert(github.clone(), choose_repo_version(github, requests)?);
+            let mut selection = choose_repo_version(github, requests, locked)?;
+            if let Some(forced_choice) = forced.get(github) {
+                selection.choice = forced_choice.clone();
+            }
+            next.insert(github.clone(), selection.choice);
+            pass_warnings.extend(selection.warnings);
         }
         if next == selections {
+            warnings = pass_warnings;
             final_pass = Some(pass);
             break;
         }
@@ -176,6 +232,11 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<PreparedGraph> {
     let pass = final_pass.ok_or_else(|| {
         anyhow!("dependency resolution did not converge after {MAX_RESOLUTION_PASSES} passes")
     })?;
+    if emit_warnings {
+        for warning in warnings {
+            eprintln!("{warning}");
+        }
+    }
 
     validate_resolved_nodes(manifest, &pass.nodes)?;
     let prepared = build_prepared(root, manifest, &pass.nodes)?;
@@ -195,9 +256,6 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<PreparedGraph> {
                 deps: node.edges.clone(),
             },
         );
-    }
-    if new_lock != original {
-        write_lock(root, &new_lock)?;
     }
 
     let mut highest_c_std = None;
@@ -220,11 +278,14 @@ pub fn prepare(root: &Path, manifest: &Manifest) -> Result<PreparedGraph> {
             graph_has_c = true;
         }
     }
-    Ok(PreparedGraph {
-        deps: prepared,
-        highest_library_c_std: highest_c_std,
-        graph_has_c,
-    })
+    Ok((
+        PreparedGraph {
+            deps: prepared,
+            highest_library_c_std: highest_c_std,
+            graph_has_c,
+        },
+        new_lock,
+    ))
 }
 
 fn run_pass(
@@ -233,6 +294,7 @@ fn run_pass(
     cache: &Path,
     selections: &BTreeMap<String, VersionChoice>,
     state: &mut ResolveState,
+    forced: &BTreeMap<String, VersionChoice>,
 ) -> Result<PassResult> {
     let mut queue = VecDeque::new();
     for dep in &manifest.deps {
@@ -250,131 +312,146 @@ fn run_pass(
     let mut nodes: BTreeMap<String, ResolvedNode> = BTreeMap::new();
     let mut request_count = 0usize;
 
-    while let Some(request) = queue.pop_front() {
-        request_count += 1;
-        if request_count > MAX_GRAPH_REQUESTS {
-            bail!(
-                "dependency graph is too large to resolve (more than {MAX_GRAPH_REQUESTS} dependency requests)"
-            );
-        }
-
-        if let Some(existing) = names.get(&request.name) {
-            if existing.github != request.github {
+    while !queue.is_empty() {
+        let mut wave = VecDeque::new();
+        std::mem::swap(&mut queue, &mut wave);
+        let mut pending: Vec<(Request, VersionChoice, String)> = Vec::new();
+        for request in wave {
+            request_count += 1;
+            if request_count > MAX_GRAPH_REQUESTS {
                 bail!(
-                    "dependency name `{}` refers to two different repositories: `{}` (via {}) and `{}` (via {})",
-                    request.name,
-                    existing.github,
-                    existing.chain.join(" -> "),
-                    request.github,
-                    request.chain_text()
+                    "dependency graph is too large to resolve (more than {MAX_GRAPH_REQUESTS} dependency requests)"
                 );
             }
-            if existing.target != request.target {
-                bail!(
-                    "dependency `{}` requests two different targets: `{}` (via {}) and `{}` (via {})",
-                    request.name,
-                    existing.target,
-                    existing.chain.join(" -> "),
-                    request.target,
-                    request.chain_text()
+
+            if let Some(existing) = names.get(&request.name) {
+                if existing.github != request.github {
+                    bail!(
+                        "dependency name `{}` refers to two different repositories: `{}` (via {}) and `{}` (via {})",
+                        request.name,
+                        existing.github,
+                        existing.chain.join(" -> "),
+                        request.github,
+                        request.chain_text()
+                    );
+                }
+                if existing.target != request.target {
+                    bail!(
+                        "dependency `{}` requests two different targets: `{}` (via {}) and `{}` (via {})",
+                        request.name,
+                        existing.target,
+                        existing.chain.join(" -> "),
+                        request.target,
+                        request.chain_text()
+                    );
+                }
+            } else {
+                names.insert(
+                    request.name.clone(),
+                    NameInfo {
+                        github: request.github.clone(),
+                        target: request.target.clone(),
+                        chain: request.chain.clone(),
+                    },
                 );
             }
-        } else {
-            names.insert(
-                request.name.clone(),
-                NameInfo {
-                    github: request.github.clone(),
-                    target: request.target.clone(),
-                    chain: request.chain.clone(),
-                },
-            );
-        }
 
-        if let Some((existing_name, chain)) = repos.get(&request.github) {
-            if existing_name != &request.name {
-                bail!(
-                    "repository `{}` is requested under two different dependency names: `{}` (via {}) and `{}` (via {})",
-                    request.github,
-                    existing_name,
-                    chain.join(" -> "),
-                    request.name,
-                    request.chain_text()
+            if let Some((existing_name, chain)) = repos.get(&request.github) {
+                if existing_name != &request.name {
+                    bail!(
+                        "repository `{}` is requested under two different dependency names: `{}` (via {}) and `{}` (via {})",
+                        request.github,
+                        existing_name,
+                        chain.join(" -> "),
+                        request.name,
+                        request.chain_text()
+                    );
+                }
+            } else {
+                repos.insert(
+                    request.github.clone(),
+                    (request.name.clone(), request.chain.clone()),
                 );
             }
-        } else {
-            repos.insert(
-                request.github.clone(),
-                (request.name.clone(), request.chain.clone()),
-            );
+
+            requests_by_repo
+                .entry(request.github.clone())
+                .or_default()
+                .push(request.clone());
+
+            let choice = if let Some(choice) = pass_selections.get(&request.github) {
+                choice.clone()
+            } else {
+                let choice = forced
+                    .get(&request.github)
+                    .cloned()
+                    .unwrap_or_else(|| initial_choice(&request, locked));
+                pass_selections.insert(request.github.clone(), choice.clone());
+                choice
+            };
+            let commit = resolve_commit(state, locked, &request.name, &request.github, &choice)?;
+            pending.push((request, choice, commit));
         }
 
-        requests_by_repo
-            .entry(request.github.clone())
-            .or_default()
-            .push(request.clone());
+        let jobs: Vec<(String, String, String)> = pending
+            .iter()
+            .map(|(request, _, commit)| {
+                (request.name.clone(), request.github.clone(), commit.clone())
+            })
+            .collect();
+        prefetch_checkouts(cache, &jobs)?;
 
-        let choice = if let Some(choice) = pass_selections.get(&request.github) {
-            choice.clone()
-        } else {
-            let choice = initial_choice(&request, locked);
-            pass_selections.insert(request.github.clone(), choice.clone());
-            choice
-        };
-        let checkout = resolve_checkout(
-            state,
-            cache,
-            locked,
-            &request.name,
-            &request.github,
-            &choice,
-        )?;
+        for (request, choice, commit) in pending {
+            let checkout = load_checkout(state, cache, &request.name, &request.github, commit)?;
 
-        if let Some(existing) = nodes.get(&request.name) {
-            if existing.github != request.github || existing.choice != choice {
-                bail!(
-                    "dependency `{}` changed while resolving the graph (via {})",
-                    request.name,
-                    request.chain_text()
+            if let Some(existing) = nodes.get(&request.name) {
+                if existing.github != request.github || existing.choice != choice {
+                    bail!(
+                        "dependency `{}` changed while resolving the graph (via {})",
+                        request.name,
+                        request.chain_text()
+                    );
+                }
+            } else {
+                let edges = checkout
+                    .package
+                    .as_ref()
+                    .map(|package| {
+                        package
+                            .deps
+                            .iter()
+                            .map(|dep| (dep.name.clone(), dep.target.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                nodes.insert(
+                    request.name.clone(),
+                    ResolvedNode {
+                        name: request.name.clone(),
+                        github: request.github.clone(),
+                        target: request.target.clone(),
+                        choice: choice.clone(),
+                        commit: checkout.commit.clone(),
+                        dir: checkout.dir.clone(),
+                        is_rivet_library: checkout.is_rivet_library,
+                        package: checkout.package.clone(),
+                        edges,
+                    },
                 );
             }
-        } else {
-            let edges = checkout
-                .package
-                .as_ref()
-                .map(|package| {
-                    package
-                        .deps
-                        .iter()
-                        .map(|dep| (dep.name.clone(), dep.target.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            nodes.insert(
-                request.name.clone(),
-                ResolvedNode {
-                    name: request.name.clone(),
-                    github: request.github.clone(),
-                    target: request.target.clone(),
-                    choice: choice.clone(),
-                    commit: checkout.commit.clone(),
-                    dir: checkout.dir.clone(),
-                    is_rivet_library: checkout.is_rivet_library,
-                    package: checkout.package.clone(),
-                    edges,
-                },
-            );
-        }
 
-        if let Some(package) = &checkout.package {
-            for child in &package.deps {
-                if request.chain.iter().any(|name| name == &child.name) {
+            if let Some(package) = &checkout.package {
+                for child in &package.deps {
+                    // Index 0 is the root package, which is not a graph node.
+                    if request.chain.iter().skip(1).any(|name| name == &child.name) {
+                        let mut chain = request.chain.clone();
+                        chain.push(child.name.clone());
+                        bail!("dependency cycle detected: {}", chain.join(" -> "));
+                    }
                     let mut chain = request.chain.clone();
                     chain.push(child.name.clone());
-                    bail!("dependency cycle detected: {}", chain.join(" -> "));
+                    queue.push_back(Request::from_dep(child, chain, false));
                 }
-                let mut chain = request.chain.clone();
-                chain.push(child.name.clone());
-                queue.push_back(Request::from_dep(child, chain, false));
             }
         }
     }
@@ -385,45 +462,36 @@ fn run_pass(
     })
 }
 
-fn initial_choice(request: &Request, locked: &BTreeMap<String, LockEntry>) -> VersionChoice {
-    if let VersionChoice::Tag(requested_tag) = &request.choice
-        && let Some(entry) = locked.get(&request.name)
-        && entry.github == request.github
-        && let Some(locked_tag) = &entry.tag
-        && let (Some(requested), Some(locked_version)) =
-            (semver_key(requested_tag), semver_key(locked_tag))
-        && locked_version.0 == requested.0
-        && locked_version >= requested
-    {
-        return VersionChoice::Tag(locked_tag.clone());
-    }
-    request.choice.clone()
-}
-
-fn resolve_checkout(
+fn resolve_commit(
     state: &mut ResolveState,
-    cache: &Path,
     locked: &BTreeMap<String, LockEntry>,
     name: &str,
     github: &str,
     choice: &VersionChoice,
-) -> Result<CheckoutMeta> {
+) -> Result<String> {
     let commit_key = (github.to_string(), choice.clone());
-    let commit = if let Some(commit) = state.commits.get(&commit_key) {
-        commit.clone()
-    } else {
-        let commit = match locked_commit(locked, name, github, choice) {
-            Some(commit) => commit,
-            None => match choice {
-                VersionChoice::Commit(commit) => manifest::validate_commit(commit)?,
-                VersionChoice::Tag(tag) => resolve_tag(name, github, tag)
-                    .with_context(|| format!("cannot resolve dependency `{name}`"))?,
-            },
-        };
-        state.commits.insert(commit_key, commit.clone());
-        commit
+    if let Some(commit) = state.commits.get(&commit_key) {
+        return Ok(commit.clone());
+    }
+    let commit = match locked_commit(locked, name, github, choice) {
+        Some(commit) => commit,
+        None => match choice {
+            VersionChoice::Commit(commit) => manifest::validate_commit(commit)?,
+            VersionChoice::Tag(tag) => resolve_tag(name, github, tag)
+                .with_context(|| format!("cannot resolve dependency `{name}`"))?,
+        },
     };
+    state.commits.insert(commit_key, commit.clone());
+    Ok(commit)
+}
 
+fn load_checkout(
+    state: &mut ResolveState,
+    cache: &Path,
+    name: &str,
+    github: &str,
+    commit: String,
+) -> Result<CheckoutMeta> {
     let checkout_key = (github.to_string(), commit.clone());
     if let Some(meta) = state.checkouts.get(&checkout_key) {
         return Ok(meta.clone());
@@ -455,6 +523,92 @@ fn resolve_checkout(
     Ok(meta)
 }
 
+fn prefetch_checkouts(cache: &Path, jobs: &[(String, String, String)]) -> Result<()> {
+    let mut unique: Vec<(String, String, String)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (name, github, commit) in jobs {
+        if seen.insert((github.clone(), commit.clone()))
+            && !cached_checkout_dir(cache, github, commit).is_dir()
+        {
+            unique.push((name.clone(), github.clone(), commit.clone()));
+        }
+    }
+    if unique.is_empty() {
+        return Ok(());
+    }
+    let workers = unique.len().min(MAX_PARALLEL_DOWNLOADS);
+    if workers <= 1 {
+        let (name, github, commit) = &unique[0];
+        ensure_cached(cache, github, commit).with_context(|| {
+            format!("cannot prepare dependency `{name}` ({github}) at commit {commit}")
+        })?;
+        return Ok(());
+    }
+
+    let next = AtomicU64::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let errors = std::sync::Mutex::new(
+        std::iter::repeat_with(|| None)
+            .take(unique.len())
+            .collect::<Vec<Option<anyhow::Error>>>(),
+    );
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed) as usize;
+                    if index >= unique.len() {
+                        break;
+                    }
+                    let (name, github, commit) = &unique[index];
+                    if let Err(err) = ensure_cached(cache, github, commit).with_context(|| {
+                        format!("cannot prepare dependency `{name}` ({github}) at commit {commit}")
+                    }) {
+                        failed.store(true, Ordering::Relaxed);
+                        let mut slots = errors.lock().unwrap_or_else(|poison| poison.into_inner());
+                        slots[index] = Some(err);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let mut slots = errors
+        .into_inner()
+        .unwrap_or_else(|poison| poison.into_inner());
+    for slot in slots.iter_mut() {
+        if let Some(err) = slot.take() {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn cached_checkout_dir(cache: &Path, github: &str, commit: &str) -> PathBuf {
+    let (owner, repo) = github
+        .split_once('/')
+        .expect("validated github has owner/repo");
+    cache.join("github").join(owner).join(repo).join(commit)
+}
+
+fn initial_choice(request: &Request, locked: &BTreeMap<String, LockEntry>) -> VersionChoice {
+    if let VersionChoice::Tag(requested_tag) = &request.choice
+        && let Some(entry) = locked.get(&request.name)
+        && entry.github == request.github
+        && let Some(locked_tag) = &entry.tag
+        && let (Some(requested), Some(locked_version)) =
+            (semver_key(requested_tag), semver_key(locked_tag))
+        && versions_compatible(locked_version, requested)
+        && locked_version >= requested
+    {
+        return VersionChoice::Tag(locked_tag.clone());
+    }
+    request.choice.clone()
+}
+
 fn locked_commit(
     locked: &BTreeMap<String, LockEntry>,
     name: &str,
@@ -474,7 +628,11 @@ fn locked_commit(
     }
 }
 
-fn choose_repo_version(github: &str, requests: &[Request]) -> Result<VersionChoice> {
+fn choose_repo_version(
+    github: &str,
+    requests: &[Request],
+    locked: &BTreeMap<String, LockEntry>,
+) -> Result<Selection> {
     let root_requests: Vec<&Request> = requests.iter().filter(|r| r.from_root).collect();
     let root_choice = if root_requests.is_empty() {
         None
@@ -483,15 +641,88 @@ fn choose_repo_version(github: &str, requests: &[Request]) -> Result<VersionChoi
     };
     let all_requests: Vec<&Request> = requests.iter().collect();
     match choose_requests(github, &all_requests) {
-        Ok(choice) => Ok(choice),
+        Ok(choice) => {
+            let choice = if root_requests.is_empty() {
+                locked_transitive_choice(locked, github, requests, &choice).unwrap_or(choice)
+            } else {
+                choice
+            };
+            Ok(Selection {
+                choice,
+                warnings: Vec::new(),
+            })
+        }
         Err(err) => {
             if let Some(root_choice) = root_choice {
-                Ok(root_choice)
+                let root_request = root_requests
+                    .iter()
+                    .copied()
+                    .find(|request| request.choice == root_choice)
+                    .unwrap_or(root_requests[0]);
+                let mut warnings = Vec::new();
+                for request in requests.iter().filter(|request| !request.from_root) {
+                    if choices_compatible(&root_choice, &request.choice) {
+                        continue;
+                    }
+                    warnings.push(format!(
+                        "warning: root dependency `{}` overrides incompatible request for repository `{}`: using {} (via {}) instead of {} (via {})",
+                        root_request.name,
+                        github,
+                        root_choice.describe(),
+                        root_request.chain_text(),
+                        request.choice.describe(),
+                        request.chain_text()
+                    ));
+                }
+                if warnings.is_empty() {
+                    warnings.push(format!(
+                        "warning: root dependency `{}` overrides conflicting dependency requests for repository `{}`: using {} (via {})",
+                        root_request.name,
+                        github,
+                        root_choice.describe(),
+                        root_request.chain_text()
+                    ));
+                }
+                Ok(Selection {
+                    choice: root_choice,
+                    warnings,
+                })
             } else {
                 Err(err)
             }
         }
     }
+}
+
+fn locked_transitive_choice(
+    locked: &BTreeMap<String, LockEntry>,
+    github: &str,
+    requests: &[Request],
+    normal: &VersionChoice,
+) -> Option<VersionChoice> {
+    let VersionChoice::Tag(_) = normal else {
+        return None;
+    };
+    let normal_key = match normal {
+        VersionChoice::Tag(tag) => semver_key(tag)?,
+        VersionChoice::Commit(_) => return None,
+    };
+    let name = requests.first()?.name.as_str();
+    let entry = locked.get(name)?;
+    if entry.github != github {
+        return None;
+    }
+    let locked_tag = entry.tag.as_ref()?;
+    let locked_key = semver_key(locked_tag)?;
+    if locked_key < normal_key {
+        return None;
+    }
+    let compatible = requests.iter().all(|request| match &request.choice {
+        VersionChoice::Tag(tag) => semver_key(tag)
+            .is_some_and(|key| versions_compatible(locked_key, key) && locked_key >= key),
+        VersionChoice::Commit(_) => false,
+    });
+    compatible.then(|| VersionChoice::Tag(locked_tag.clone()))
 }
 
 fn choose_requests(github: &str, requests: &[&Request]) -> Result<VersionChoice> {
@@ -543,14 +774,26 @@ fn choose_requests(github: &str, requests: &[&Request]) -> Result<VersionChoice>
         })
         .collect();
     if parsed.iter().all(|key| key.is_some()) {
-        let major = parsed[0].expect("checked").0;
+        let first = parsed[0].expect("checked");
         if let Some(idx) = parsed
             .iter()
-            .position(|key| key.expect("checked").0 != major)
+            .position(|key| key.expect("checked").0 != first.0)
         {
             return Err(conflict_error(
                 github,
                 "different major versions were requested",
+                distinct[0],
+                distinct[idx],
+            ));
+        }
+        if first.0 == 0
+            && let Some(idx) = parsed
+                .iter()
+                .position(|key| key.expect("checked").1 != first.1)
+        {
+            return Err(conflict_error(
+                github,
+                "incompatible pre-1.0 minor versions were requested",
                 distinct[0],
                 distinct[idx],
             ));
@@ -599,6 +842,26 @@ fn conflict_error(github: &str, reason: &str, left: &Request, right: &Request) -
         right.choice.describe(),
         right.chain_text()
     )
+}
+
+fn versions_compatible(left: (u64, u64, u64), right: (u64, u64, u64)) -> bool {
+    left.0 == right.0 && (left.0 != 0 || left.1 == right.1)
+}
+
+fn choices_compatible(left: &VersionChoice, right: &VersionChoice) -> bool {
+    match (left, right) {
+        (VersionChoice::Commit(a), VersionChoice::Commit(b)) => a == b,
+        (VersionChoice::Tag(a), VersionChoice::Tag(b)) => {
+            if a == b {
+                return true;
+            }
+            match (semver_key(a), semver_key(b)) {
+                (Some(a), Some(b)) => versions_compatible(a, b),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 fn semver_key(tag: &str) -> Option<(u64, u64, u64)> {
@@ -814,7 +1077,7 @@ fn load_lock(root: &Path) -> Result<BTreeMap<String, LockEntry>> {
     Ok(lock.packages)
 }
 
-fn write_lock(root: &Path, packages: &BTreeMap<String, LockEntry>) -> Result<()> {
+pub(crate) fn lock_contents(packages: &BTreeMap<String, LockEntry>) -> Result<String> {
     let lock = LockFile {
         version: LOCK_VERSION,
         packages: packages.clone(),
@@ -822,6 +1085,11 @@ fn write_lock(root: &Path, packages: &BTreeMap<String, LockEntry>) -> Result<()>
     let mut text =
         serde_json::to_string_pretty(&lock).context("failed to serialize package.lock")?;
     text.push('\n');
+    Ok(text)
+}
+
+fn write_lock(root: &Path, packages: &BTreeMap<String, LockEntry>) -> Result<()> {
+    let text = lock_contents(packages)?;
     let path = root.join("package.lock");
     let tmp = root.join(format!(
         ".package.lock.tmp-{}-{}",
@@ -888,7 +1156,7 @@ fn ensure_cached(cache: &Path, github: &str, commit: &str) -> Result<PathBuf> {
         .split_once('/')
         .expect("validated github has owner/repo");
     let parent = cache.join("github").join(owner).join(repo);
-    let final_dir = parent.join(commit);
+    let final_dir = cached_checkout_dir(cache, github, commit);
     if final_dir.is_dir() {
         return Ok(final_dir);
     }
@@ -977,6 +1245,50 @@ impl Drop for TempDirGuard {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+pub(crate) fn latest_compatible_tag(github: &str, current_tag: &str) -> Result<Option<String>> {
+    let Some(current) = semver_key(current_tag) else {
+        return Ok(None);
+    };
+    let url = github_url(github);
+    let output = Command::new("git")
+        .args(["ls-remote", "--tags", &url])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .context("failed to run `git ls-remote` (git must be installed)")?;
+    if !output.status.success() {
+        bail!(
+            "git ls-remote failed for `{github}`: {}",
+            git_error_text(&output)
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut best: Option<((u64, u64, u64), String)> = None;
+    for line in text.lines() {
+        let Some((sha, name)) = line.split_once('\t') else {
+            continue;
+        };
+        if manifest::validate_commit(sha.trim()).is_err() {
+            continue;
+        }
+        let Some(tag) = name.strip_prefix("refs/tags/") else {
+            continue;
+        };
+        if tag.ends_with("^{}") || manifest::validate_tag(tag).is_err() {
+            continue;
+        }
+        let Some(key) = semver_key(tag) else {
+            continue;
+        };
+        if versions_compatible(key, current) && key > current {
+            let candidate = (key, tag.to_string());
+            if best.as_ref().is_none_or(|existing| candidate > *existing) {
+                best = Some(candidate);
+            }
+        }
+    }
+    Ok(best.map(|(_, tag)| tag))
 }
 
 fn github_url(github: &str) -> String {

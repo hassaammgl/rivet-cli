@@ -1,5 +1,7 @@
 mod build;
 mod deps;
+mod edit;
+mod manage;
 mod manifest;
 mod new;
 
@@ -41,6 +43,30 @@ enum Command {
     },
     /// Resolve dependencies and write package.lock and .pkg/deps.cmake
     Fetch,
+    /// Add a dependency to package.lua
+    Add {
+        /// GitHub repository in `owner/repo` form
+        github: String,
+        /// Tag to depend on
+        #[arg(long, conflicts_with = "commit")]
+        tag: Option<String>,
+        /// Full 40-character commit SHA to depend on
+        #[arg(long, conflicts_with = "tag")]
+        commit: Option<String>,
+        /// CMake target provided by the dependency
+        #[arg(long)]
+        target: String,
+    },
+    /// Remove a dependency from package.lua
+    Remove {
+        /// Dependency name as declared in package.lua
+        name: String,
+    },
+    /// Update dependencies to newer compatible tags
+    Update {
+        /// Only update this dependency
+        name: Option<String>,
+    },
 }
 
 fn main() {
@@ -95,6 +121,38 @@ fn run() -> Result<()> {
             let root = build::find_root()?;
             build::fetch(&root)?;
             println!("Fetched dependencies in {}", root.display());
+        }
+        Command::Add {
+            github,
+            tag,
+            commit,
+            target,
+        } => {
+            let root = build::find_root()?;
+            let name = manage::add(
+                &root,
+                manage::AddSpec {
+                    github,
+                    tag,
+                    commit,
+                    target,
+                },
+            )?;
+            println!("Added dependency `{name}` to package.lua");
+        }
+        Command::Remove { name } => {
+            let root = build::find_root()?;
+            manage::remove(&root, &name)?;
+            println!("Removed dependency `{name}` from package.lua");
+        }
+        Command::Update { name } => {
+            let root = build::find_root()?;
+            let changed = manage::update(&root, name)?;
+            if changed {
+                println!("Updated dependencies in {}", root.display());
+            } else {
+                println!("All dependencies are already up to date");
+            }
         }
     }
     Ok(())

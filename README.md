@@ -13,6 +13,10 @@ rivet run                   # Debug build and run
 rivet build --release       # Release build in build/release/
 rivet run --release         # Release build and run
 rivet fetch                 # Resolve dependencies and write .pkg/deps.cmake
+rivet add owner/repo --tag v1 --target repo   # Add a dependency
+rivet remove repo           # Remove a dependency
+rivet update                # Update dependencies to newer compatible tags
+rivet update repo           # Update only one dependency
 ```
 
 ## Standards
@@ -79,11 +83,16 @@ Rivet reads every dependency's `package.lua` in the sandbox and resolves the
 whole dependency graph before building (or fetching). A rivet library can have
 its own `deps`, including diamonds where two libraries depend on the same
 repository. Requests for the same repository at different semver tags with the
-same major version select the highest requested tag. Different major versions,
-conflicting non-semver tags, or different commits are errors showing both
-dependency chains. Only a direct dependency in the root `package.lua` can
-override a conflicting transitive request. The same dependency name pointing to
-different repositories, and dependency cycles, are errors.
+same major version select the highest requested tag. Before `1.0.0`, different
+minor versions are incompatible: `0.1.0` and `0.1.3` can be combined, while
+`0.1` and `0.9` conflict. Different major versions, incompatible pre-`1.0.0`
+minor versions, conflicting non-semver tags, or different commits are errors
+showing both dependency chains. Only a direct dependency in the root
+`package.lua` can override a conflicting transitive request; when an override
+replaces an incompatible request, rivet prints a warning with both versions and
+the dependency chain of the overridden request. The same dependency name pointing
+to different repositories, and dependency cycles (excluding an incoming
+dependency that merely shares the root package's name), are errors.
 
 `rivet build` writes `package.lock`, which stores the full resolved graph: every
 direct and transitive dependency's repository, selected tag/commit, resolved
@@ -100,10 +109,28 @@ Release build in a separate `build/release/` directory; the default profile is
 Debug in `build/debug/`.
 
 Downloads go into a shared cache (download to a temporary folder, then atomic
-rename to `<cache>/github/<owner>/<repo>/<commit>`). Override the cache location
-with `RIVET_CACHE_DIR`; otherwise the OS user cache directory is used. A project
-with `package.lock` and a populated cache builds and fetches without network
-access.
+rename to `<cache>/github/<owner>/<repo>/<commit>`), with a small bounded worker
+pool for parallel fetches. `package.lock` output is deterministic regardless of
+download order. Override the cache location with `RIVET_CACHE_DIR`; otherwise the
+OS user cache directory is used. A project with `package.lock` and a populated
+cache builds and fetches without network access.
+
+## Managing dependencies
+
+`rivet add owner/repo --tag v1 --target repo` adds the dependency using the
+repository name as the dependency name (or use `--commit <40-char-sha>` instead
+of `--tag`). `rivet remove name` removes a declared dependency. Both update
+`package.lock` and `.pkg/deps.cmake`, and preserve comments and formatting in
+`package.lua` by editing only the affected lines. If `package.lua` uses a
+dynamic `deps` expression or another form that cannot be edited safely, rivet
+stops before writing anything and prints the exact line to edit by hand.
+
+`rivet update` moves direct and transitive semver-tagged dependencies to the
+newest newer tag that is compatible under the major-version rule (and, before
+`1.0.0`, the same-minor rule); `rivet update name` updates only that dependency.
+Non-semver tags and commit pins are left unchanged. Any failure in `add`,
+`remove`, or `update` leaves `package.lua` and `package.lock` byte-for-byte
+unchanged.
 
 The network test against `fmtlib/fmt` is ignored by default:
 

@@ -169,6 +169,35 @@ fn validate_library_package(root: &Path, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn prepare_dependency_outputs(
+    root: &Path,
+    manifest: &Manifest,
+    graph: &deps::PreparedGraph,
+) -> Result<Vec<(PathBuf, String)>> {
+    let root_has_c = root.join("src").is_dir() && deps::dir_has_c_source(&root.join("src"));
+    let inferred_c_std = if manifest.c_std.is_none() && (root_has_c || graph.graph_has_c) {
+        graph.highest_library_c_std
+    } else {
+        None
+    };
+    let mut effective = manifest.clone();
+    effective.c_std = manifest.c_std.or(inferred_c_std);
+    let mut outputs = Vec::new();
+    outputs.push((
+        root.join(".pkg").join("deps.cmake"),
+        generate_deps_cmake(&effective, &graph.deps)?,
+    ));
+    for dep in &graph.deps {
+        if let Some(library_name) = &dep.rivet_library {
+            outputs.push((
+                dep.cmake_dir.join("CMakeLists.txt"),
+                generate_rivet_library_cmake(library_name, dep, &effective),
+            ));
+        }
+    }
+    Ok(outputs)
+}
+
 fn write_dependency_files(
     root: &Path,
     manifest: &Manifest,

@@ -315,7 +315,11 @@ pub fn load(root: &Path) -> Result<Manifest> {
     let path = root.join("package.lua");
     let source =
         fs::read_to_string(&path).with_context(|| format!("cannot read `{}`", path.display()))?;
-    parse_manifest(&source).with_context(|| format!("invalid `{}`", path.display()))
+    parse_source(&source).with_context(|| format!("invalid `{}`", path.display()))
+}
+
+pub(crate) fn parse_source(source: &str) -> Result<Manifest> {
+    parse_manifest(source)
 }
 
 fn parse_manifest(source: &str) -> Result<Manifest> {
