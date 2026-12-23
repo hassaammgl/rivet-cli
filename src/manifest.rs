@@ -150,12 +150,6 @@ pub struct Dependency {
     pub target: String,
 }
 
-impl Dependency {
-    pub fn github_url(&self) -> String {
-        format!("https://github.com/{}.git", self.github)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PackageType {
     #[default]
@@ -172,7 +166,7 @@ impl PackageType {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub name: String,
     pub version: String,

@@ -60,13 +60,27 @@ pub fn build(root: &Path, profile: BuildProfile) -> Result<BuildResult> {
     let manifest = manifest::load(root)?;
     validate_library_package(root, &manifest)?;
     let langs = discover_languages(&root.join("src"))?;
-    validate_language_standards(&manifest, &langs)?;
-    let requested = standards_summary(&manifest, &langs);
 
     deps::validate_lock(root)?;
     check_cmake_version()?;
-    let prepared = deps::prepare(root, &manifest)?;
-    let cmake_file = generate_cmake(&manifest, &langs, root.join("include").is_dir(), &prepared)?;
+    let graph = deps::prepare(root, &manifest)?;
+    let inferred_c_std = if manifest.c_std.is_none() && (langs.c || graph.graph_has_c) {
+        graph.highest_library_c_std
+    } else {
+        None
+    };
+    let mut effective = manifest.clone();
+    effective.c_std = manifest.c_std.or(inferred_c_std);
+    if inferred_c_std.is_some() {
+        println!(
+            "Using c_std = {} (inferred from dependency libraries)",
+            effective.c_std.expect("inferred c_std is set").label()
+        );
+    }
+    validate_language_standards(&effective, &langs)?;
+    let requested = standards_summary(&effective, &langs);
+    let prepared = graph.deps;
+    let cmake_file = generate_cmake(&effective, &langs, root.join("include").is_dir(), &prepared)?;
 
     let pkg_dir = root.join(".pkg");
     fs::create_dir_all(&pkg_dir)
@@ -74,7 +88,7 @@ pub fn build(root: &Path, profile: BuildProfile) -> Result<BuildResult> {
     let cmake_path = pkg_dir.join("CMakeLists.txt");
     fs::write(&cmake_path, cmake_file)
         .with_context(|| format!("cannot write `{}`", cmake_path.display()))?;
-    write_dependency_files(root, &manifest, &prepared)?;
+    write_dependency_files(root, &effective, &prepared)?;
 
     let build_dir = root.join("build").join(profile.dir_name());
     let configure = Command::new("cmake")
@@ -127,24 +141,30 @@ pub fn fetch(root: &Path) -> Result<()> {
     let manifest = manifest::load(root)?;
     validate_library_package(root, &manifest)?;
     deps::validate_lock(root)?;
-    let prepared = deps::prepare(root, &manifest)?;
-    write_dependency_files(root, &manifest, &prepared)
+    let graph = deps::prepare(root, &manifest)?;
+    let root_has_c = root.join("src").is_dir() && deps::dir_has_c_source(&root.join("src"));
+    let inferred_c_std = if manifest.c_std.is_none() && (root_has_c || graph.graph_has_c) {
+        graph.highest_library_c_std
+    } else {
+        None
+    };
+    let mut effective = manifest.clone();
+    effective.c_std = manifest.c_std.or(inferred_c_std);
+    if inferred_c_std.is_some() {
+        println!(
+            "Using c_std = {} (inferred from dependency libraries)",
+            effective.c_std.expect("inferred c_std is set").label()
+        );
+    }
+    write_dependency_files(root, &effective, &graph.deps)
 }
 
 fn validate_library_package(root: &Path, manifest: &Manifest) -> Result<()> {
-    if manifest.package_type == PackageType::Lib {
-        if !manifest.deps.is_empty() {
-            bail!(
-                "library package `{}` has its own dependencies; library dependencies are not supported yet",
-                manifest.name
-            );
-        }
-        if !root.join("include").is_dir() {
-            bail!(
-                "library package `{}` must have a public `include` directory for its headers",
-                manifest.name
-            );
-        }
+    if manifest.package_type == PackageType::Lib && !root.join("include").is_dir() {
+        bail!(
+            "library package `{}` must have a public `include` directory for its headers",
+            manifest.name
+        );
     }
     Ok(())
 }
@@ -221,6 +241,13 @@ fn generate_rivet_library_cmake(
     out.push_str(&format!(
         "target_include_directories({library_name} PUBLIC {include})\n"
     ));
+    if !dep.dependency_targets.is_empty() {
+        out.push_str(&format!("target_link_libraries({library_name} PUBLIC"));
+        for target in &dep.dependency_targets {
+            out.push_str(&format!(" {}", cmake_quoted(target)));
+        }
+        out.push_str(")\n");
+    }
     let mut props = Vec::new();
     if langs.c
         && let Some(std) = project.c_std.or(dep.rivet_c_std)
@@ -737,10 +764,12 @@ endfunction()
             ))
         ));
         out.push_str("endif()\n");
-        out.push_str(&format!(
-            "list(APPEND RIVET_DEP_TARGETS {})\n",
-            cmake_quoted(&dep.target)
-        ));
+        if dep.direct {
+            out.push_str(&format!(
+                "list(APPEND RIVET_DEP_TARGETS {})\n",
+                cmake_quoted(&dep.target)
+            ));
+        }
     }
     for dep in deps {
         let source = cmake_quoted(&dep.cmake_dir.to_string_lossy());

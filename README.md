@@ -40,10 +40,14 @@ flags from dependency interfaces, and applies the project standard to the
 dependency targets themselves. Standard requirements inside CMake generator
 expressions are detected too, so they cannot be silently dropped.
 
-## GitHub dependencies (direct dependencies only)
+If the dependency graph contains C code and the root `package.lua` does not set
+`c_std`, rivet uses the highest `c_std` declared by dependency libraries and
+prints the chosen standard.
 
-Direct dependencies are declared in `package.lua` with `github` (`owner/repo`),
-either a `tag` or a full 40-character `commit`, and the CMake `target` to link:
+## GitHub dependencies and transitive graphs
+
+Dependencies are declared in `package.lua` with `github` (`owner/repo`), either
+a `tag` or a full 40-character `commit`, and the CMake `target` to link:
 
 ```lua
 return {
@@ -71,22 +75,35 @@ library package (a `package.lua` with `type = "lib"` and public headers in
 `include/`) exposing its package name as the target. Both are added with
 `add_subdirectory` and linked into the project.
 
-`rivet build` writes `package.lock`, which stores the full resolved commit SHA
-for each direct dependency. A locked commit is reused even if the tag moves.
-If `package.lua` changes, only the changed dependency entry is re-resolved;
-other locked entries stay pinned.
+Rivet reads every dependency's `package.lua` in the sandbox and resolves the
+whole dependency graph before building (or fetching). A rivet library can have
+its own `deps`, including diamonds where two libraries depend on the same
+repository. Requests for the same repository at different semver tags with the
+same major version select the highest requested tag. Different major versions,
+conflicting non-semver tags, or different commits are errors showing both
+dependency chains. Only a direct dependency in the root `package.lua` can
+override a conflicting transitive request. The same dependency name pointing to
+different repositories, and dependency cycles, are errors.
 
-`rivet fetch` resolves dependencies and writes `package.lock` and
+`rivet build` writes `package.lock`, which stores the full resolved graph: every
+direct and transitive dependency's repository, selected tag/commit, resolved
+commit SHA, and dependency edges. A locked commit is reused even if the tag
+moves. If `package.lua` changes, only the changed part of the graph is
+re-resolved; unchanged locked entries stay pinned.
+
+`rivet fetch` resolves the whole graph and writes `package.lock` and
 `.pkg/deps.cmake` without requiring a `src/` directory or running CMake. Plain
 CMake projects can include `.pkg/deps.cmake` and link `${RIVET_DEP_TARGETS}`.
-Use `rivet build --release` / `rivet run --release` for a Release build in a
-separate `build/release/` directory; the default profile is Debug in
-`build/debug/`.
+Both `rivet fetch` and builds work offline with the full lock file and a
+populated cache. Use `rivet build --release` / `rivet run --release` for a
+Release build in a separate `build/release/` directory; the default profile is
+Debug in `build/debug/`.
 
 Downloads go into a shared cache (download to a temporary folder, then atomic
 rename to `<cache>/github/<owner>/<repo>/<commit>`). Override the cache location
 with `RIVET_CACHE_DIR`; otherwise the OS user cache directory is used. A project
-with `package.lock` and a populated cache builds without network access.
+with `package.lock` and a populated cache builds and fetches without network
+access.
 
 The network test against `fmtlib/fmt` is ignored by default:
 
@@ -125,6 +142,8 @@ The dependency's package name (`mathlib`) is the generated CMake target; its
 wrapper enables the languages actually used by the library, so a C rivet library
 builds inside a C++-only application. The library is compiled using the
 depending project's standards. If the library's `package.lua` declares a newer
-standard than the project, rivet stops with an error. Library dependencies do
-not yet support their own `deps`; rivet reports a clear "not supported yet"
-error instead of silently ignoring them.
+standard than the project, rivet stops with an error.
+
+Library packages may have their own `deps`. Their transitive dependencies are
+resolved and locked as part of the graph, and the generated library wrapper
+links them publicly so headers and targets propagate to consumers.

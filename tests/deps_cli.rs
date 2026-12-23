@@ -251,6 +251,32 @@ fn assert_no_temp_dirs(dir: &Path) {
     }
 }
 
+fn make_library_repo(
+    root: &Path,
+    name: &str,
+    fields: &str,
+    header: &str,
+    source_path: &str,
+    source: &str,
+    tags: &[&str],
+) -> (LocalRepo, String) {
+    let manifest = format!(
+        "return {{\n  name = \"{name}\",\n  version = \"0.1.0\",\n  type = \"lib\",\n{fields}}}\n"
+    );
+    let header_path = format!("include/{name}.h");
+    LocalRepo::create(
+        root,
+        "acme",
+        name,
+        &[
+            ("package.lua", manifest.as_str()),
+            (&header_path, header),
+            (source_path, source),
+        ],
+        tags,
+    )
+}
+
 #[test]
 fn builds_and_links_github_dependency() {
     if !have_build_tools() {
@@ -1193,28 +1219,21 @@ fn c_rivet_library_builds_inside_cpp_only_app() {
 }
 
 #[test]
-fn rivet_library_with_own_deps_is_rejected_clearly() {
+fn rivet_library_with_own_deps_builds_transitively() {
     if !have_build_tools() {
         eprintln!("skipping: cmake/ninja not available");
         return;
     }
     let root = temp_dir("rivet-lib-own-deps");
     let cache = root.join("cache");
-    LocalRepo::create(
+    make_value_repo(&root, "helper", 40);
+    make_library_repo(
         &root,
-        "acme",
         "withdeps",
-        &[
-            (
-                "package.lua",
-                "return {\n  name = \"withdeps\",\n  version = \"0.1.0\",\n  type = \"lib\",\n  cpp_std = \"c++17\",\n  deps = {\n    helper = { github = \"acme/helper\", tag = \"v1\", target = \"helper\" },\n  },\n}\n",
-            ),
-            ("include/withdeps.h", "int withdeps_value();\n"),
-            (
-                "src/withdeps.cpp",
-                "#include \"withdeps.h\"\nint withdeps_value() { return 1; }\n",
-            ),
-        ],
+        "  cpp_std = \"c++17\",\n  deps = {\n    helper = { github = \"acme/helper\", tag = \"v1\", target = \"helper\" },\n  },\n",
+        "int withdeps_value();\n",
+        "src/withdeps.cpp",
+        "#include \"withdeps.h\"\n#include \"helper.h\"\nint withdeps_value() { return helper_value() + 2; }\n",
         &["v1"],
     );
     let app = root.join("app");
@@ -1229,20 +1248,25 @@ fn rivet_library_with_own_deps_is_rejected_clearly() {
   },
 }
 "#,
-        &[("src/main.cpp", "int main() { return 0; }\n")],
+        &[(
+            "src/main.cpp",
+            "#include <iostream>\n#include \"withdeps.h\"\nint main() { std::cout << withdeps_value() << '\\n'; }\n",
+        )],
     );
     let env = dep_env(&root, &cache);
-    let output = rivet(&app, &["build"], &env);
-    assert!(!output.status.success());
-    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
-    assert!(combined.contains("not supported yet"), "output: {combined}");
-    assert!(combined.contains("withdeps"), "output: {combined}");
-    assert!(!app.join(".pkg").exists());
+    let output = rivet(&app, &["run"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    assert_eq!(last_line(&output), "42");
     fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn root_library_with_own_deps_is_rejected_clearly() {
+fn root_library_with_own_deps_builds() {
     if !have_build_tools() {
         eprintln!("skipping: cmake/ninja not available");
         return;
@@ -1267,16 +1291,26 @@ fn root_library_with_own_deps_is_rejected_clearly() {
             ("include/mylib.h", "int mylib_value();\n"),
             (
                 "src/mylib.cpp",
-                "#include \"mylib.h\"\nint mylib_value() { return 1; }\n",
+                "#include \"mylib.h\"\n#include \"helper.h\"\nint mylib_value() { return helper_value() + 1; }\n",
             ),
         ],
     );
     let env = dep_env(&root, &cache);
     let output = rivet(&lib, &["build"], &env);
-    assert!(!output.status.success());
-    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
-    assert!(combined.contains("not supported yet"), "output: {combined}");
-    assert!(!lib.join(".pkg").exists());
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let built = stdout(&output);
+    let archive = built
+        .lines()
+        .find_map(|line| line.strip_prefix("Built "))
+        .unwrap_or_else(|| panic!("missing Built line in stdout: {built}"));
+    assert!(Path::new(archive.trim()).is_file());
+    let lock = read_lock(&lib);
+    assert_eq!(lock["packages"]["helper"]["github"], "acme/helper");
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1429,6 +1463,724 @@ fn fetch_works_from_plain_cmake_project_without_src() {
     let run = Command::new(&exe).output().unwrap();
     assert!(run.status.success(), "stderr: {}", stderr(&run));
     assert_eq!(last_line(&run), "hello from dep");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn transitive_diamond_builds_locks_full_graph_and_works_offline() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("diamond");
+    let cache = root.join("cache");
+    let (_d, d_sha) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 7; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v1\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\n#include \"d.h\"\nint b_value() { return d_value() + 10; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "c",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v1\", target = \"d\" },\n  },\n",
+        "int c_value();\n",
+        "src/c.cpp",
+        "#include \"c.h\"\n#include \"d.h\"\nint c_value() { return d_value() + 20; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    c = { github = "acme/c", tag = "v1", target = "c" },
+  },
+}
+"#,
+        &[(
+            "src/main.cpp",
+            "#include <iostream>\n#include \"b.h\"\n#include \"c.h\"\nint main() { std::cout << b_value() + c_value() << '\\n'; }\n",
+        )],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["run"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    assert_eq!(last_line(&output), "44");
+
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["b"]["deps"]["d"], "d");
+    assert_eq!(lock["packages"]["c"]["deps"]["d"], "d");
+    assert_eq!(lock["packages"]["d"]["commit"], d_sha);
+    assert!(lock["packages"]["d"].get("deps").is_none());
+    let deps_cmake = fs::read_to_string(app.join(".pkg/deps.cmake")).unwrap();
+    assert!(
+        deps_cmake.contains("rivet_check_dependency(\"d\""),
+        "{deps_cmake}"
+    );
+    assert!(
+        deps_cmake.contains("rivet_check_dependency(\"b\""),
+        "{deps_cmake}"
+    );
+
+    // The full graph is in package.lock and the shared cache; fetch and build
+    // must both work offline.
+    fs::remove_dir_all(root.join("remotes")).unwrap();
+    fs::remove_dir_all(root.join("git-work")).unwrap();
+    fs::remove_dir_all(app.join("build")).unwrap();
+    fs::remove_dir_all(app.join(".pkg")).unwrap();
+    let fetch = rivet(&app, &["fetch"], &env);
+    assert!(
+        fetch.status.success(),
+        "offline fetch stderr: {}\nstdout: {}",
+        stderr(&fetch),
+        stdout(&fetch)
+    );
+    assert_eq!(lock_commit(&app, "d"), d_sha);
+    let offline = rivet(&app, &["run"], &env);
+    assert!(
+        offline.status.success(),
+        "offline run stderr: {}\nstdout: {}",
+        stderr(&offline),
+        stdout(&offline)
+    );
+    assert_eq!(last_line(&offline), "44");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn transitive_same_major_tags_choose_highest() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("same-major");
+    let cache = root.join("cache");
+    let (d, d1) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["v1.0.0"],
+    );
+    let d2 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 2; }\n",
+        )],
+        "newer minor",
+    );
+    assert_ne!(d1, d2);
+    d.tag("v1.2.0", &d2);
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v1.0.0\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\n#include \"d.h\"\nint b_value() { return d_value() + 10; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "c",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v1.2.0\", target = \"d\" },\n  },\n",
+        "int c_value();\n",
+        "src/c.cpp",
+        "#include \"c.h\"\n#include \"d.h\"\nint c_value() { return d_value() + 20; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    c = { github = "acme/c", tag = "v1", target = "c" },
+  },
+}
+"#,
+        &[(
+            "src/main.cpp",
+            "#include <iostream>\n#include \"b.h\"\n#include \"c.h\"\nint main() { std::cout << b_value() + c_value() << '\\n'; }\n",
+        )],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["run"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    assert_eq!(last_line(&output), "34");
+    let lock = read_lock(&app);
+    assert_eq!(lock["packages"]["d"]["tag"], "v1.2.0");
+    assert_eq!(lock["packages"]["d"]["commit"], d2);
+
+    fs::remove_dir_all(root.join("remotes")).unwrap();
+    fs::remove_dir_all(root.join("git-work")).unwrap();
+    fs::remove_dir_all(app.join(".pkg")).unwrap();
+    let offline = rivet(&app, &["fetch"], &env);
+    assert!(
+        offline.status.success(),
+        "offline fetch stderr: {}\nstdout: {}",
+        stderr(&offline),
+        stdout(&offline)
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn transitive_different_major_tags_fail_with_both_chains() {
+    let root = temp_dir("major-conflict");
+    let cache = root.join("cache");
+    let (d, _) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["v1.0.0"],
+    );
+    let d2 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 2; }\n",
+        )],
+        "major two",
+    );
+    d.tag("v2.0.0", &d2);
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v1.0.0\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "c",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v2.0.0\", target = \"d\" },\n  },\n",
+        "int c_value();\n",
+        "src/c.cpp",
+        "#include \"c.h\"\nint c_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    c = { github = "acme/c", tag = "v1", target = "c" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(combined.contains("app -> b -> d"), "output: {combined}");
+    assert!(combined.contains("app -> c -> d"), "output: {combined}");
+    assert!(combined.contains("v1.0.0"), "output: {combined}");
+    assert!(combined.contains("v2.0.0"), "output: {combined}");
+    assert!(combined.contains("acme/d"), "output: {combined}");
+    assert!(!app.join(".pkg").exists());
+    assert!(!app.join("package.lock").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn transitive_non_semver_tag_conflict_fails_with_both_chains() {
+    let root = temp_dir("non-semver-conflict");
+    let cache = root.join("cache");
+    let (d, _) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["stable"],
+    );
+    let d2 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 2; }\n",
+        )],
+        "next branch",
+    );
+    d.tag("next", &d2);
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"stable\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "c",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"next\", target = \"d\" },\n  },\n",
+        "int c_value();\n",
+        "src/c.cpp",
+        "#include \"c.h\"\nint c_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    c = { github = "acme/c", tag = "v1", target = "c" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}\n", stdout(&output), stderr(&output)));
+    assert!(combined.contains("app -> b -> d"), "output: {combined}");
+    assert!(combined.contains("app -> c -> d"), "output: {combined}");
+    assert!(combined.contains("stable"), "output: {combined}");
+    assert!(combined.contains("next"), "output: {combined}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn transitive_commit_conflict_fails_with_both_chains() {
+    let root = temp_dir("commit-conflict");
+    let cache = root.join("cache");
+    let (d, d1) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &[],
+    );
+    let d2 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 2; }\n",
+        )],
+        "second commit",
+    );
+    let b_fields = format!(
+        "  cpp_std = \"c++17\",\n  deps = {{\n    d = {{ github = \"acme/d\", commit = \"{d1}\", target = \"d\" }},\n  }},\n"
+    );
+    let c_fields = format!(
+        "  cpp_std = \"c++17\",\n  deps = {{\n    d = {{ github = \"acme/d\", commit = \"{d2}\", target = \"d\" }},\n  }},\n"
+    );
+    make_library_repo(
+        &root,
+        "b",
+        &b_fields,
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "c",
+        &c_fields,
+        "int c_value();\n",
+        "src/c.cpp",
+        "#include \"c.h\"\nint c_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    c = { github = "acme/c", tag = "v1", target = "c" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(combined.contains("app -> b -> d"), "output: {combined}");
+    assert!(combined.contains("app -> c -> d"), "output: {combined}");
+    assert!(combined.contains(&d1), "output: {combined}");
+    assert!(combined.contains(&d2), "output: {combined}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn same_dependency_name_with_different_repos_fails_with_chains() {
+    let root = temp_dir("name-repo-conflict");
+    let cache = root.join("cache");
+    make_library_repo(
+        &root,
+        "one",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int one_value();\n",
+        "src/one.cpp",
+        "#include \"one.h\"\nint one_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "two",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int two_value();\n",
+        "src/two.cpp",
+        "#include \"two.h\"\nint two_value() { return 2; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    x = { github = \"acme/one\", tag = \"v1\", target = \"one\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "c",
+        "  cpp_std = \"c++17\",\n  deps = {\n    x = { github = \"acme/two\", tag = \"v1\", target = \"two\" },\n  },\n",
+        "int c_value();\n",
+        "src/c.cpp",
+        "#include \"c.h\"\nint c_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    c = { github = "acme/c", tag = "v1", target = "c" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(combined.contains("`x`"), "output: {combined}");
+    assert!(combined.contains("acme/one"), "output: {combined}");
+    assert!(combined.contains("acme/two"), "output: {combined}");
+    assert!(combined.contains("app -> b -> x"), "output: {combined}");
+    assert!(combined.contains("app -> c -> x"), "output: {combined}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dependency_cycle_fails_with_chain() {
+    let root = temp_dir("cycle");
+    let cache = root.join("cache");
+    make_library_repo(
+        &root,
+        "a",
+        "  cpp_std = \"c++17\",\n  deps = {\n    b = { github = \"acme/b\", tag = \"v1\", target = \"b\" },\n  },\n",
+        "int a_value();\n",
+        "src/a.cpp",
+        "#include \"a.h\"\nint a_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    a = { github = \"acme/a\", tag = \"v1\", target = \"a\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    a = { github = "acme/a", tag = "v1", target = "a" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(combined.contains("cycle"), "output: {combined}");
+    assert!(
+        combined.contains("app -> a -> b -> a"),
+        "output: {combined}"
+    );
+    assert!(!app.join(".pkg").exists());
+    assert!(!app.join("package.lock").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn root_dependency_overrides_conflicting_transitive_request() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("root-override");
+    let cache = root.join("cache");
+    let (d, _) = make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++17\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["v1.0.0"],
+    );
+    let d2 = d.commit(
+        &[(
+            "src/d.cpp",
+            "#include \"d.h\"\nint d_value() { return 2; }\n",
+        )],
+        "v2",
+    );
+    d.tag("v2.0.0", &d2);
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v1.0.0\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\n#include \"d.h\"\nint b_value() { return d_value() + 5; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+    d = { github = "acme/d", tag = "v2.0.0", target = "d" },
+  },
+}
+"#,
+        &[(
+            "src/main.cpp",
+            "#include <iostream>\n#include \"b.h\"\nint main() { std::cout << b_value() << '\\n'; }\n",
+        )],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["run"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    assert_eq!(last_line(&output), "7");
+    assert_eq!(lock_commit(&app, "d"), d2);
+    assert_eq!(read_lock(&app)["packages"]["d"]["tag"], "v2.0.0");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn c_std_is_inferred_from_libraries_and_printed() {
+    if !have_build_tools() {
+        eprintln!("skipping: cmake/ninja not available");
+        return;
+    }
+    let root = temp_dir("infer-c-std");
+    let cache = root.join("cache");
+    make_library_repo(
+        &root,
+        "clib11",
+        "  c_std = \"c11\",\n  deps = {},\n",
+        "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint clib11_value(void);\n#ifdef __cplusplus\n}\n#endif\n",
+        "src/clib11.c",
+        "#include \"clib11.h\"\nint clib11_value(void) { return 11; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "clib17",
+        "  c_std = \"c17\",\n  deps = {},\n",
+        "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint clib17_value(void);\n#ifdef __cplusplus\n}\n#endif\n",
+        "src/clib17.c",
+        "#include \"clib17.h\"\nint clib17_value(void) { return 17; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    clib11 = { github = "acme/clib11", tag = "v1", target = "clib11" },
+    clib17 = { github = "acme/clib17", tag = "v1", target = "clib17" },
+  },
+}
+"#,
+        &[(
+            "src/main.cpp",
+            "#include <iostream>\n#include \"clib11.h\"\n#include \"clib17.h\"\nint main() { std::cout << clib11_value() + clib17_value() << '\\n'; }\n",
+        )],
+    );
+    let env = dep_env(&root, &cache);
+    let build = rivet(&app, &["build"], &env);
+    assert!(
+        build.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&build),
+        stdout(&build)
+    );
+    let build_stdout = normalized(&stdout(&build));
+    assert!(
+        build_stdout.contains("c_std = c17"),
+        "stdout: {build_stdout}"
+    );
+    assert!(build_stdout.contains("inferred"), "stdout: {build_stdout}");
+    let deps_cmake = fs::read_to_string(app.join(".pkg/deps.cmake")).unwrap();
+    assert!(
+        deps_cmake.contains("set(RIVET_PROJECT_C_STD \"c17\")"),
+        "{deps_cmake}"
+    );
+    let mut saw_wrappers = 0;
+    for entry in fs::read_dir(app.join(".pkg/rivet-deps")).unwrap() {
+        let wrapper = entry.unwrap().path().join("CMakeLists.txt");
+        let text = fs::read_to_string(&wrapper).unwrap();
+        if text.contains("add_library(clib11 STATIC") {
+            assert!(text.contains("C_STANDARD 17"), "{text}");
+            saw_wrappers += 1;
+        }
+        if text.contains("add_library(clib17 STATIC") {
+            assert!(text.contains("C_STANDARD 17"), "{text}");
+            saw_wrappers += 1;
+        }
+    }
+    assert_eq!(saw_wrappers, 2);
+    let run = rivet(&app, &["run"], &env);
+    assert!(
+        run.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&run),
+        stdout(&run)
+    );
+    assert_eq!(last_line(&run), "28");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn transitive_rivet_library_newer_standard_fails_clearly() {
+    let root = temp_dir("transitive-lib-newer");
+    let cache = root.join("cache");
+    make_library_repo(
+        &root,
+        "d",
+        "  cpp_std = \"c++20\",\n  deps = {},\n",
+        "int d_value();\n",
+        "src/d.cpp",
+        "#include \"d.h\"\nint d_value() { return 1; }\n",
+        &["v1"],
+    );
+    make_library_repo(
+        &root,
+        "b",
+        "  cpp_std = \"c++17\",\n  deps = {\n    d = { github = \"acme/d\", tag = \"v1\", target = \"d\" },\n  },\n",
+        "int b_value();\n",
+        "src/b.cpp",
+        "#include \"b.h\"\nint b_value() { return 1; }\n",
+        &["v1"],
+    );
+    let app = root.join("app");
+    write_project(
+        &app,
+        r#"return {
+  name = "app",
+  version = "0.1.0",
+  cpp_std = "c++17",
+  deps = {
+    b = { github = "acme/b", tag = "v1", target = "b" },
+  },
+}
+"#,
+        &[],
+    );
+    let env = dep_env(&root, &cache);
+    let output = rivet(&app, &["fetch"], &env);
+    assert!(!output.status.success());
+    let combined = normalized(&format!("{}\n{}", stdout(&output), stderr(&output)));
+    assert!(
+        combined.contains("dependency `d` needs cpp_std = c++20"),
+        "output: {combined}"
+    );
+    assert!(
+        combined.contains("project has cpp_std = c++17"),
+        "output: {combined}"
+    );
+    assert!(!app.join(".pkg").exists());
+    assert!(!app.join("package.lock").exists());
     fs::remove_dir_all(&root).unwrap();
 }
 
